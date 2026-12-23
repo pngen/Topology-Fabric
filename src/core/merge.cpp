@@ -117,12 +117,13 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
     for (size_t i = 0; i < c.nodes.size(); ++i) {
       const auto& cn = c.nodes[i];
       std::string key = group_key(cn);
-      // A node beyond the bound resolves nothing: an edge to it is dangling and
-      // is dropped below. More about a node that is already in is welcome.
-      if (groups.size() >= bounds.max_nodes && !groups.count(key)) { ++dropped; continue; }
-      groups[key].members.push_back(Member{&cn, ci, i});
       ownRefs[ci].try_emplace(cn.ref, key);
       anyRef.try_emplace(cn.ref, key);
+      // A node beyond the bound resolves nothing: an edge to it is dangling and
+      // is dropped below. Its ref stays known, so that the edge does not go to
+      // the node of another provider. More about a node that is already in is welcome.
+      if (groups.size() >= bounds.max_nodes && !groups.count(key)) { ++dropped; continue; }
+      groups[key].members.push_back(Member{&cn, ci, i});
       if (machineKey.empty() && cn.type == NodeType::MACHINE) machineKey = key;
     }
   }
@@ -188,6 +189,12 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
     node.properties.emplace("tf.merged_providers",
                             PropertyValue::make_string_array(std::move(providers)));
     node.properties.emplace("tf.merged_members", PropertyValue(static_cast<int64_t>(members.size())));
+    // No snapshot takes such a node, and an edge to it would be left dangling.
+    if (!detail::node_fits(node, bounds)) {
+      mg.warnings.push_back("node " + node.id.to_hex() + " exceeds a string or array bound; node dropped");
+      groupNodeId[key] = kNullNodeId;
+      continue;
+    }
     groupNodeId[key] = node.id;
     mg.nodes.emplace(node.id, std::move(node));
   }
@@ -228,6 +235,11 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
       e.hop_count = ce.hop_count;
       e.peer_capability = ce.peer_capability;
       e.properties = ce.properties;
+      if (!detail::edge_fits(e, bounds)) {
+        mg.warnings.push_back("edge " + e.source.to_hex() + " -> " + e.target.to_hex() +
+                              " exceeds a string or array bound; edge dropped");
+        continue;
+      }
       const auto at = known.find(e.key());
       if (at != known.end()) { combine(mg.edges[at->second], std::move(e)); continue; }
       if (mg.edges.size() >= bounds.max_edges) { ++droppedEdges; continue; }

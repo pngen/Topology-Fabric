@@ -127,4 +127,10 @@ TF_TEST(cli_path_commands_print_json) {
     ASSERT(topology_fabric::json::parse(r.out).ok());
   }
 }
+
+TF_TEST(cli_rank_without_a_candidate_fails) {
+  // No provider contributes a shared memory domain, so there is no path to one.
+  ASSERT(gives("rank --source \"CPU 0\" --type numa_node", 0, "cost="));
+  ASSERT(gives("rank --source \"CPU 0\" --type shared_memory_domain", 1, "no reachable candidate"));
+}
 #endif

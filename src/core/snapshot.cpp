@@ -3,6 +3,7 @@
 #include "topology_fabric/result.hpp"
 #include "internal.hpp"
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 
 namespace topology_fabric {
@@ -43,8 +44,14 @@ ValidationResult SnapshotBuilder::validate(const std::unordered_map<TopologyNode
       v.add_error("edge references unknown target node " + e.target.to_hex());
   }
   // 2. Self-containment and duplicate native identity.
+  // By id, so the same graph always gets the same texts.
+  std::vector<TopologyNodeId> ids;
+  ids.reserve(nodes.size());
+  for (const auto& entry : nodes) ids.push_back(entry.first);
+  std::sort(ids.begin(), ids.end());
   std::unordered_map<std::string, TopologyNodeId> seen_key;
-  for (const auto& [id, n] : nodes) {
+  for (const auto& id : ids) {
+    const TopologyNode& n = nodes.at(id);
     if (n.type == NodeType::UNKNOWN && n.category.empty())
       v.add_warning("node " + id.to_hex() + " has unknown type and no extension category");
     std::string key = detail::identity_key(n.type, n.native);
@@ -110,9 +117,7 @@ bool SnapshotBuilder::add_node(TopologyNode node) {
   if (taken_) return false;
   if (nodes_.size() >= bounds_.max_nodes) { validation_.add_warning("max_nodes exceeded; node dropped"); return false; }
   if (node.id.is_null()) { validation_.add_warning("node without an id dropped"); return false; }
-  if (!detail::text_fits({&node.category, &node.name, &node.display_name}, bounds_) ||
-      !detail::native_fits(node.native, bounds_) || !detail::provenance_fits(node.provenance, bounds_) ||
-      !detail::properties_fit(node.properties, bounds_)) {
+  if (!detail::node_fits(node, bounds_)) {
     validation_.add_warning("node " + node.id.to_hex() + " exceeds a string or array bound; node dropped");
     return false;
   }
@@ -144,15 +149,22 @@ std::shared_ptr<const TopologySnapshot> SnapshotBuilder::take() {
   taken_ = true;
   // Validate (starts from independently-forced warnings).
   auto v = validate(nodes_, edges_);
-  // Merge with explicitly set validation results (warnings/errors).
-  for (auto& e : validation_.errors) v.add_error(std::move(e));
-  for (auto& w : validation_.warnings) v.add_warning(std::move(w));
-
   // Texts about the snapshot keep to its bound like the texts in it.
   for (auto* s : {&metadata_.snapshot_id, &metadata_.machine_identity, &metadata_.schema_version,
                   &metadata_.provider_versions}) detail::clip(*s, bounds_.max_string_bytes);
-  for (auto* list : {&metadata_.warnings, &v.errors, &v.warnings})
+  for (auto* list : {&metadata_.warnings, &v.errors, &v.warnings, &validation_.errors, &validation_.warnings})
     for (auto& s : *list) detail::clip(s, bounds_.max_string_bytes);
+
+  // Merge with explicitly set validation results (warnings/errors). Those of a
+  // document repeat what validate() finds again.
+  auto add_others = [](std::vector<std::string>& found, std::vector<std::string>& given) {
+    if (given.empty()) return;
+    const std::unordered_set<std::string> again(found.begin(), found.end());
+    for (auto& s : given) if (!again.count(s)) found.push_back(std::move(s));
+  };
+  if (!validation_.errors.empty()) v.ok = false;
+  add_others(v.errors, validation_.errors);
+  add_others(v.warnings, validation_.warnings);
 
   auto snap = std::make_shared<TopologySnapshot>();
   snap->nodes_ = std::move(nodes_);

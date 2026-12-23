@@ -109,8 +109,7 @@ TopologyPath trace(const TopologySnapshot& snap, const Routes& routes, TopologyN
     const double cost = add_edge_terms(un, vn, e, w, terms);
     p.segments.push_back(PathSegment{prev, cur, index, e.type, cost});
     p.total_cost += cost;
-    double bw = e.bandwidth_bytes_per_sec.value_or(default_bandwidth_bps(un, vn));
-    if (bw <= 0.0) bw = w.bandwidth_ref_bps;
+    const double bw = e.bandwidth_bytes_per_sec.value_or(default_bandwidth_bps(un, vn));
     p.estimated_bandwidth_bps = (std::min)(p.estimated_bandwidth_bps, bw);
     p.estimated_latency_ns += e.latency_ns.value_or(default_latency_ns(un, vn));
     p.confidence = ConfidenceRanking::minimum(p.confidence, e.confidence);

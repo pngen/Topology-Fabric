@@ -32,6 +32,11 @@ std::string link_text(const TopologyEdge& e) {
   if (e.hop_count) o.set("hop_count", json::Value(static_cast<int64_t>(e.hop_count)));
   if (e.locality_score) o.set("locality_score", json::Value(*e.locality_score));
   if (e.peer_capability) o.set("peer_capability", json::Value(*e.peer_capability));
+  if (!e.properties.empty()) {
+    json::Value props = json::Value::object();
+    for (const auto& [k, v] : e.properties) props.set(k, detail::property_to_json(v));
+    o.set("properties", std::move(props));
+  }
   return json::dump(o, json::WriteMode::Compact);
 }
 

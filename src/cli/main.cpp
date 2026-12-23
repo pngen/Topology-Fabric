@@ -336,7 +336,7 @@ int rank(const Options& o, const TopologyRuntime& rt, const TopologySnapshot& sn
       std::cout << e.id.to_hex() << "  cost=" << e.cost << "  " << to_string(e.locality) << "  " << (n ? n->name : std::string()) << "\n";
     }
   }
-  return kOk;
+  return rr.found ? kOk : kFailed;
 }
 
 int explain_path(const Options& o, const TopologyRuntime& rt, const TopologySnapshot& sn) {

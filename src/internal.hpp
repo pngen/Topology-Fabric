@@ -3,6 +3,7 @@
 #pragma once
 #include "topology_fabric/snapshot.hpp"
 #include "topology_fabric/query.hpp"
+#include "topology_fabric/json.hpp"
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
@@ -11,17 +12,25 @@
 namespace topology_fabric {
 namespace detail {
 
+// How much of a text keeps to a bound once it is written: a byte that is no
+// UTF-8 is written as the three bytes of U+FFFD. Never ends within a character.
+inline size_t fitting(const std::string& s, size_t max) noexcept {
+  if (s.size() <= max / 3) return s.size();
+  size_t at = 0;
+  for (size_t written = 0; at < s.size();) {
+    const size_t n = json::detail::utf8_sequence(s.data(), s.size(), at);
+    written += n ? n : 3;
+    if (written > max) break;
+    at += n ? n : 1;
+  }
+  return at;
+}
 // Whether a text or a property value keeps to the bounds of a snapshot. What
 // does not is never put into one: it could be written but not read back.
 inline bool text_fits(std::initializer_list<const std::string*> texts, const Bounds& b) noexcept {
-  return std::all_of(texts.begin(), texts.end(), [&](const std::string* s) { return s->size() <= b.max_string_bytes; });
+  return std::all_of(texts.begin(), texts.end(), [&](const std::string* s) { return fitting(*s, b.max_string_bytes) == s->size(); });
 }
-// Cuts a text at the bound, never within a UTF-8 character.
-inline void clip(std::string& s, size_t max) {
-  if (s.size() <= max) return;
-  while (max > 0 && (static_cast<unsigned char>(s[max]) & 0xC0u) == 0x80u) --max;
-  s.resize(max);
-}
+inline void clip(std::string& s, size_t max) { s.resize(fitting(s, max)); }
 inline bool native_fits(const NativeIdentity& n, const Bounds& b) noexcept {
   return text_fits({&n.cuda_uuid, &n.name, &n.network_interface_name, &n.network_hardware_id, &n.storage_id,
                     &n.storage_device_path, &n.machine_name, &n.os_version}, b);
@@ -31,18 +40,25 @@ inline bool provenance_fits(const Provenance& p, const Bounds& b) noexcept {
 }
 inline bool property_fits(const std::string& key, const PropertyValue& v, const Bounds& b) noexcept {
   const size_t max_text = (std::min)(b.max_string_bytes, PropertyValue::kMaxStringBytes);
-  if (key.size() > max_text) return false;
-  if (v.is_string()) return v.as_string().size() <= max_text;
+  auto fits = [&](const std::string& s) { return fitting(s, max_text) == s.size(); };
+  if (!fits(key)) return false;
+  if (v.is_string()) return fits(v.as_string());
   if (v.is_int_array()) return v.as_int_array().size() <= PropertyValue::kMaxVectorItems;
   if (v.is_string_array()) {
     const auto& a = v.as_string_array();
-    return a.size() <= PropertyValue::kMaxVectorItems &&
-           std::all_of(a.begin(), a.end(), [&](const std::string& s) { return s.size() <= max_text; });
+    return a.size() <= PropertyValue::kMaxVectorItems && std::all_of(a.begin(), a.end(), fits);
   }
   return true;
 }
 inline bool properties_fit(const PropertyMap& m, const Bounds& b) noexcept {
   return std::all_of(m.begin(), m.end(), [&](const auto& kv) { return property_fits(kv.first, kv.second, b); });
+}
+inline bool node_fits(const TopologyNode& n, const Bounds& b) noexcept {
+  return text_fits({&n.category, &n.name, &n.display_name}, b) && native_fits(n.native, b) &&
+         provenance_fits(n.provenance, b) && properties_fit(n.properties, b);
+}
+inline bool edge_fits(const TopologyEdge& e, const Bounds& b) noexcept {
+  return provenance_fits(e.provenance, b) && properties_fit(e.properties, b);
 }
 
 // An accelerator and its memory can carry the same native identity (the CUDA

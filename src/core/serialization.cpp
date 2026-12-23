@@ -322,6 +322,16 @@ std::shared_ptr<const TopologySnapshot> read_snapshot(const std::string& jsonTex
   meta.schema_version = schema ? schema->as_string() : kSnapshotSchemaVersion;
   if (auto* v = root.find("warnings"); v && v->is_array())
     for (auto& w : v->as_array()) if (w.is_string()) meta.warnings.push_back(w.as_string());
+  // What was wrong with the snapshot when it was written still is. Validation
+  // runs again, but cannot find what a caller reported or a bound dropped.
+  if (auto* v = root.find("validation")) {
+    ValidationResult found;
+    if (auto* l = v->find("errors"); l && l->is_array())
+      for (auto& e : l->as_array()) if (e.is_string()) found.add_error(e.as_string());
+    if (auto* l = v->find("warnings"); l && l->is_array())
+      for (auto& w : l->as_array()) if (w.is_string()) found.add_warning(w.as_string());
+    b.set_validation(std::move(found));
+  }
 
   auto* nodes = root.find("nodes");
   if (!nodes || !nodes->is_array())

@@ -26,7 +26,8 @@ std::vector<std::string> build_reasons(const TopologyPath& p, const DistanceBrea
   }
   if (d.root_crossings > 0) reasons.push_back("crosses_pci_root");
   if (d.pci_depth == 0 && p.locality != LocalityClass::UNKNOWN) reasons.push_back("direct_connectivity");
-  if (d.uncertainty > 0) reasons.push_back("uncertain_path");
+  // Of the ranked path; the distance is along the one with the fewest hops.
+  if (p.confidence == Confidence::LOW || p.confidence == Confidence::UNKNOWN) reasons.push_back("uncertain_path");
   std::sort(reasons.begin(), reasons.end());
   return reasons;
 }

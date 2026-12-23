@@ -4,10 +4,12 @@
 #include "topology_fabric/diff.hpp"
 #include "topology_fabric/json.hpp"
 #include "topology_fabric/result.hpp"
+#include <algorithm>
 #include <chrono>
 #include <clocale>
 #include <limits>
 #include <locale>
+#include <stdexcept>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -102,6 +104,14 @@ class ThrowingProvider : public TopologyProvider {
   std::string name() const override { return "broken"; }
   std::string version() const override { return "2.5"; }
   Contribution discover(const DiscoveryContext&) override { throw 42; }
+};
+
+// A provider that cannot say its version either, such as one without its driver.
+class NoVersionProvider : public TopologyProvider {
+ public:
+  std::string name() const override { return "driverless"; }
+  std::string version() const override { throw std::runtime_error("no driver"); }
+  Contribution discover(const DiscoveryContext&) override { throw std::runtime_error("no driver"); }
 };
 
 // Digit groups and a decimal comma, as in many locales.
@@ -261,6 +271,49 @@ TF_TEST(bounds_hold_when_a_snapshot_is_built) {
   ASSERT_THROWS(serialize_snapshot_json(*large));
 }
 
+TF_TEST(text_that_grows_when_written_keeps_to_the_bound) {
+  // A byte that is no UTF-8 takes three bytes in the document.
+  const std::string grows(100, '\xFF');
+  Bounds small;
+  small.max_string_bytes = 200;
+  SnapshotBuilder b(small);
+  TopologyNode named = node("n", NodeType::MACHINE), property = node("p", NodeType::MACHINE);
+  named.name = grows;
+  property.properties.emplace("p", PropertyValue(grows));
+  ASSERT(!b.add_node(named));
+  ASSERT(!b.add_node(property));
+  ASSERT(b.add_node(node("fits", NodeType::MACHINE)));
+  SnapshotMetadata meta;
+  meta.warnings.push_back(grows);
+  b.set_metadata(meta);
+  ASSERT(import_error(serialize_snapshot_json(*b.take()), small) == ErrorCode::OK);
+}
+
+TF_TEST(validation_survives_a_round_trip) {
+  Bounds two;
+  two.max_nodes = 2;
+  SnapshotBuilder b(two);
+  ValidationResult own;
+  own.add_error("refused by the caller");
+  b.set_validation(own);
+  TopologyNode g0 = node("g0", NodeType::ACCELERATOR), g1 = node("g1", NodeType::ACCELERATOR);
+  g0.native.cuda_uuid = g1.native.cuda_uuid = "same";
+  b.add_node(g0);
+  b.add_node(g1);
+  ASSERT(!b.add_node(node("dropped", NodeType::MACHINE)));
+  const auto snap = b.take();
+  const auto back = deserialize_snapshot_json(serialize_snapshot_json(*snap), two);
+  ASSERT(snap->validation().errors.size() == 2);
+  ASSERT(back->validation().errors == snap->validation().errors);
+  ASSERT(back->validation().warnings == snap->validation().warnings);
+
+  // Without an error that validate() finds again, the snapshot is still not valid.
+  SnapshotBuilder c;
+  c.set_validation(own);
+  c.add_node(g0);
+  ASSERT(!deserialize_snapshot_json(serialize_snapshot_json(*c.take()))->validation().ok);
+}
+
 TF_TEST(accelerator_and_its_memory_are_two_nodes) {
   // Without a PCI address and a UUID both are known by the CUDA ordinal only.
   Contribution c;
@@ -396,6 +449,48 @@ TF_TEST(large_graphs_are_compared_and_ranked_quickly) {
 
 // ---- Queries ----------------------------------------------------------------------
 
+TF_TEST(path_beside_a_missing_parent) {
+  // Both devices name a parent that the snapshot does not have.
+  const TopologyNode a = node("a", NodeType::PCI_DEVICE), c = node("c", NodeType::PCI_DEVICE);
+  const TopologyNode missing = node("missing", NodeType::PCI_BRIDGE);
+  SnapshotBuilder b;
+  b.add_node(a);
+  b.add_node(c);
+  b.add_edge(link(missing, a, EdgeType::CONTAINS));
+  b.add_edge(link(missing, c, EdgeType::CONTAINS));
+  b.add_edge(link(a, c, EdgeType::CONNECTED_TO));
+  const auto snap = b.take();
+  ASSERT(!snap->validation().ok);
+  ASSERT(shortest_path(*snap, a.id, c.id).found);
+  ASSERT(rank_candidates(*snap, a.id, NodeType::PCI_DEVICE, 0, CostWeights{}).ranked.size() == 1);
+}
+
+TF_TEST(link_without_bandwidth_is_the_bottleneck) {
+  const auto snap = build_snapshot({{NodeType::MACHINE, "m", "m"}, {NodeType::PCI_BRIDGE, "b", "b"}, {NodeType::ACCELERATOR, "g", "g"}},
+                                   {edge("m", "b", EdgeType::CONTAINS, EdgeDirection::DIRECTED, 5e9),
+                                    edge("b", "g", EdgeType::CONTAINS, EdgeDirection::DIRECTED, 0.0)});
+  const auto m = id_of(*snap, "m"), g = id_of(*snap, "g");
+  ASSERT(shortest_path(*snap, m, g).estimated_bandwidth_bps == 0.0);
+  ASSERT(distance_between(*snap, m, g, CostWeights{}).measured_bandwidth_bps == 0.0);
+}
+
+TF_TEST(rank_reasons_are_about_the_ranked_path) {
+  // The direct link is so slow that the way through x is the cheaper one.
+  auto reasons = [](Confidence direct, Confidence detour) {
+    auto slow = edge("m", "g", EdgeType::CONNECTED_TO, EdgeDirection::UNDIRECTED, 1e6);
+    auto in = edge("m", "x", EdgeType::CONNECTED_TO), out = edge("x", "g", EdgeType::CONNECTED_TO);
+    slow.confidence = direct;
+    in.confidence = out.confidence = detour;
+    const auto snap = build_snapshot({{NodeType::MACHINE, "m", "m"}, {NodeType::PCI_BRIDGE, "x", "x"}, {NodeType::ACCELERATOR, "g", "g"}},
+                                     {slow, in, out});
+    const auto r = rank_candidates(*snap, id_of(*snap, "m"), NodeType::ACCELERATOR, 0, CostWeights{});
+    return r.found ? r.ranked[0].reasons : std::vector<std::string>{"not found"};
+  };
+  auto uncertain = [](const std::vector<std::string>& r) { return std::count(r.begin(), r.end(), "uncertain_path") == 1; };
+  ASSERT(uncertain(reasons(Confidence::HIGH, Confidence::LOW)));
+  ASSERT(!uncertain(reasons(Confidence::LOW, Confidence::HIGH)));
+}
+
 TF_TEST(root_is_found_through_every_parent) {
   SnapshotBuilder b;
   const TopologyNode other = node("other", NodeType::EXTENSION), m = node("m", NodeType::MACHINE);
@@ -519,6 +614,89 @@ TF_TEST(runtime_survives_any_exception) {
   ASSERT(snap->metadata().provider_versions == "broken=2.5");
   ASSERT(snap->metadata().partial_discovery);
   ASSERT(snap->metadata().warnings.size() == 1);
+}
+
+TF_TEST(runtime_drops_an_oversized_node_with_its_edges) {
+  Bounds small;
+  small.max_string_bytes = 200;
+  TopologyRuntime rt(small);
+  Contribution c;
+  c.nodes = {part("m", NodeType::MACHINE, "m"), part("g", NodeType::ACCELERATOR, std::string(201, 'g'))};
+  c.edges.push_back(edge("m", "g", EdgeType::CONTAINS));
+  rt.providers().register_provider(std::make_shared<FakeProvider>("a", c));
+  const auto snap = rt.discover();
+  ASSERT(snap->node_count() == 1);
+  ASSERT(snap->edge_count() == 0);
+  ASSERT(snap->validation().ok);
+  ASSERT(!snap->metadata().warnings.empty());
+}
+
+TF_TEST(runtime_survives_a_provider_without_a_version) {
+  TopologyRuntime rt;
+  Contribution c;
+  c.nodes = {part("m", NodeType::MACHINE, "m")};
+  rt.providers().register_provider(std::make_shared<NoVersionProvider>());
+  rt.providers().register_provider(std::make_shared<FakeProvider>("a", c));
+  std::shared_ptr<const TopologySnapshot> snap;
+  try { snap = rt.discover(); } catch (...) {}
+  ASSERT(snap != nullptr);
+  if (!snap) return;
+  ASSERT(snap->node_count() == 1);
+  ASSERT(snap->metadata().provider_versions == "driverless=unknown;a=7.0");
+  ASSERT(snap->metadata().partial_discovery);
+}
+
+TF_TEST(runtime_drops_what_is_over_a_bound_with_its_edges) {
+  // The bridge is over the bound of a property. The device below it goes to the
+  // machine, like one whose own edge is over the bound.
+  const PropertyValue large(std::string(PropertyValue::kMaxStringBytes + 1, 'x'));
+  TopologyRuntime rt;
+  Contribution c;
+  c.nodes = {part("m", NodeType::MACHINE, "m"), part("b", NodeType::PCI_BRIDGE, "b"),
+             part("d", NodeType::PCI_DEVICE, "d"), part("e", NodeType::PCI_DEVICE, "e")};
+  c.nodes[1].properties.emplace("p", large);
+  c.edges = {edge("m", "b", EdgeType::CONTAINS), edge("b", "d", EdgeType::CONTAINS), edge("m", "e", EdgeType::CONTAINS)};
+  c.edges[2].properties.emplace("p", large);
+  rt.providers().register_provider(std::make_shared<FakeProvider>("a", c));
+  const auto snap = rt.discover();
+  ASSERT(snap->validation().ok);
+  ASSERT(snap->node_count() == 3);
+  ASSERT(!snap->metadata().warnings.empty());
+  for (const char* name : {"d", "e"})
+    ASSERT(root_ancestor(*snap, id_of(*snap, name), NodeType::MACHINE) == id_of(*snap, "m"));
+}
+
+TF_TEST(merge_bound_keeps_refs_local_to_a_provider) {
+  // The second provider's own dev0 is beyond the bound. Its edge is dropped and
+  // does not go to the dev0 of the first provider.
+  Contribution a, b;
+  a.nodes = {part("m", NodeType::MACHINE, "m"), part("dev0", NodeType::STORAGE_DEVICE, "disk")};
+  b.nodes = {part("dev0", NodeType::NETWORK_INTERFACE, "nic")};
+  b.edges.push_back(edge("m", "dev0", EdgeType::CONTAINS));
+  Bounds two;
+  two.max_nodes = 2;
+  const auto mg = merge_contributions({a, b}, two);
+  ASSERT(mg.nodes.size() == 2);
+  ASSERT(mg.edges.empty());
+  ASSERT(merge_contributions({a, b}, {}).edges.size() == 1);
+}
+
+TF_TEST(diff_reports_edge_properties) {
+  auto make = [](int lanes) {
+    const TopologyNode m = node("m", NodeType::MACHINE), g = node("g", NodeType::ACCELERATOR);
+    SnapshotBuilder b;
+    b.add_node(m);
+    b.add_node(g);
+    TopologyEdge e = link(m, g, EdgeType::CONNECTED_TO);
+    e.properties.emplace("lanes", PropertyValue(lanes));
+    b.add_edge(e);
+    return b.take();
+  };
+  const auto four = make(4);
+  const auto d = compare_snapshots(*four, *make(2));
+  ASSERT(d.material_change);
+  ASSERT(d.events.size() == 1 && d.events[0].key == "edge.link" && d.events[0].on_edge);
+  ASSERT(compare_snapshots(*four, *deserialize_snapshot_json(serialize_snapshot_json(*four))).events.empty());
 }
 
 TF_TEST(runtime_uses_the_first_machine) {

@@ -1,7 +1,7 @@
 # Testing
 
 Topology Fabric uses a small dependency-free test harness (tests/test_harness.hpp) and two
-executables: `tf_tests` (110 cases for the library and the discovery) and `tf_cli_tests` (9 cases
+executables: `tf_tests` (120 cases for the library and the discovery) and `tf_cli_tests` (10 cases
 that run the command-line program). This document describes the suites, the methodology, and the
 guarantees the tests provide.
 

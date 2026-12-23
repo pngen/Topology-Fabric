@@ -63,7 +63,17 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::discover() {
     } catch (...) {
       failed("an exception of unknown type");
     }
-    if (cont.provider.empty()) { cont.provider = provider->name(); cont.version = provider->version(); }
+    if (cont.provider.empty()) {
+      cont.provider = provider->name();
+      try {
+        cont.version = provider->version();
+      } catch (...) {
+        cont.version = "unknown";
+        cont.partial = true;
+        cont.success = false;
+        cont.warnings.push_back("provider threw when asked for its version");
+      }
+    }
     const auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     telemetry_.record_provider_run(provider->name(), cont.success, ms);

@@ -84,9 +84,11 @@ PathClass classify_path(const TopologySnapshot& snap, TopologyNodeId from, Topol
     // Same PCI bridge: both endpoints under a common PCI bridge.
     const auto pa = parents(snap, from, EdgeType::CONTAINS);
     const auto pb = parents(snap, to, EdgeType::CONTAINS);
-    for (auto x : pa)
-      if (std::find(pb.begin(), pb.end(), x) != pb.end() && snap.node(x).type == NodeType::PCI_BRIDGE)
+    for (auto x : pa) {
+      const TopologyNode* p = snap.find_node(x);   // an edge of an invalid snapshot can dangle
+      if (p && p->type == NodeType::PCI_BRIDGE && std::find(pb.begin(), pb.end(), x) != pb.end())
         return PathClass::SAME_PCI_BRIDGE;
+    }
     if (same_ancestor(snap, from, to, NodeType::PCI_ROOT)) return PathClass::SAME_ROOT_COMPLEX;
   }
 
