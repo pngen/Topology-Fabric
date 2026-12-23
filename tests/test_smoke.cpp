@@ -7,7 +7,7 @@ using namespace topology_fabric;
 
 TF_TEST(smoke_version) {
   ASSERT_EQ(std::string(kVersionString), "1.0.0");
-  ASSERT(kVersionMajor == 1);
+  static_assert(kVersionMajor == 1);
 }
 
 TF_TEST(smoke_snapshot_build) {

@@ -26,11 +26,12 @@ thread-safe on a const snapshot.
 The builder accumulates edges and nodes and validates invariants:
 
 - add_node(node) returns false (and records a warning) when the builder is already taken, when
-  max_nodes is exceeded, when the node property map exceeds max_edges, or when the node id is a
-  duplicate (keeps the first). Otherwise it inserts and returns true.
-- add_edge(edge) returns false when taken or when max_edges is exceeded; otherwise pushes and
-  returns true.
-- set_metadata / set_validation / set_bounds.
+  max_nodes is exceeded, when the node property map exceeds max_edges, when the node id is null or a
+  duplicate (keeps the first), or when a string or an array is over its bound. Otherwise it inserts
+  and returns true.
+- add_edge(edge) returns false when taken, when max_edges is exceeded, or when a string or an array
+  is over its bound; otherwise pushes and returns true.
+- set_metadata / set_validation / set_bounds. Metadata texts are cut at max_string_bytes.
 - take() runs validate(nodes, edges), merges any explicitly set validation results, moves data into
   the immutable snapshot, and builds the bidirectional adjacency map (both endpoints of every edge
   get an EdgeRef, so path search is undirected and locality reasoning works).
@@ -47,15 +48,15 @@ Bounds (snapshot.hpp) is the resource budget:
 | max_snapshot_bytes | 512 MiB (512 << 20) |
 | max_path_length | 16,384 |
 
-Both the merge and the builder enforce these; recursion/depth is bounded by the JSON parser (see
+The merge and the builder enforce the first three, serialization max_snapshot_bytes, and the path
+queries max_path_length; recursion/depth is bounded by the JSON parser (see
 SECURITY.md).
 
 ## Validation
 
 SnapshotBuilder::validate checks invariants and returns a ValidationResult (ok, errors, warnings):
 dangling edges, duplicate native identity, self-containment, containment cycles (Kahn
-topological sort), missing reverse PEER_TO (warning), accelerator PCI-binding mismatch (warning),
-and unknown-type-without-category (warning). Validation failures are counted into telemetry.
+topological sort), missing reverse PEER_TO (warning), and unknown-type-without-category (warning). Validation failures are counted into telemetry.
 
 ## Generation tracking
 
@@ -79,10 +80,14 @@ PROPERTY_CHANGED, CAPABILITY_CHANGED, LOCALITY_CHANGED, PROVIDER_CHANGED.
 
 is_material_event decides which events count as a material change:
 
+- a node whose type changed (key "node.type") is material, a new name ("node.name") is not.
 - structural events (NODE_ADDED / NODE_REMOVED / EDGE_ADDED / EDGE_REMOVED),
   CAPABILITY_CHANGED, LOCALITY_CHANGED, PROVIDER_CHANGED are material.
-- PROPERTY_CHANGED is material only when on_edge is true (edge property changes reflect link
-  structure facts); node property changes (telemetry) are not material.
+- PROPERTY_CHANGED is otherwise material only when on_edge is true (edge property changes reflect
+  link structure facts, key "edge.link"); node property changes (telemetry) are not material.
+
+An event carries the text before and after the change. A property that disappeared has an empty
+after.
 
 Material-change detection is what keeps generation numbers stable across non-structural
 rediscoveries.
@@ -95,6 +100,6 @@ without any locks or data races.
 
 ## Synthetic and imported snapshots
 
-TopologyRuntime::import_synthetic(json) parses a snapshot document and, if its metadata.synthetic
-flag is not set, rebuilds the immutable snapshot with synthetic=true. SnapshotMetadata.synthetic
+import_synthetic_json(json) and TopologyRuntime::import_synthetic(json) parse a snapshot document and
+mark the snapshot as synthetic, whatever the document says. SnapshotMetadata.synthetic
 and node-level synthetic flags clearly mark imported/synthetic topologies.

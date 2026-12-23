@@ -10,11 +10,13 @@ namespace topology_fabric {
 
 inline constexpr const char* kSnapshotSchemaVersion = "1.0.0";
 
-// Serialize a snapshot to JSON text.
+// Serialize a snapshot to JSON text. The text can be read back with the bounds
+// of the snapshot; throws TopologyError (OVERSIZED) when it would exceed them.
 std::string serialize_snapshot_json(const TopologySnapshot& snap, bool pretty = false);
 
 // Deserialize a snapshot from JSON text. Bounds-limited and reject-on-malformed.
-// Throws TopologyError on malformed/oversized input.
+// Throws TopologyError on malformed/oversized input, and with UNSUPPORTED on a
+// document of another major schema version.
 std::shared_ptr<const TopologySnapshot> deserialize_snapshot_json(const std::string& json,
                                                                   const Bounds& bounds = {});
 

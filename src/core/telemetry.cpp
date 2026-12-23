@@ -1,5 +1,6 @@
 
 #include "topology_fabric/telemetry.hpp"
+#include <utility>
 
 namespace topology_fabric {
 
@@ -7,6 +8,9 @@ void Telemetry::record_discovery_run() noexcept { std::lock_guard<std::mutex> lk
 void Telemetry::record_nodes(uint64_t count) noexcept { std::lock_guard<std::mutex> lk(mu_); s_.nodes_total = count; }
 void Telemetry::record_edges(uint64_t count) noexcept { std::lock_guard<std::mutex> lk(mu_); s_.edges_total = count; }
 void Telemetry::record_node_type(NodeType t, uint64_t count) noexcept { std::lock_guard<std::mutex> lk(mu_); s_.nodes_by_type[t] = count; }
+void Telemetry::record_node_types(std::unordered_map<NodeType, uint64_t> counts) noexcept {
+  std::lock_guard<std::mutex> lk(mu_); s_.nodes_by_type = std::move(counts);
+}
 void Telemetry::record_provider_run(const std::string& provider, bool success, double ms) noexcept {
   std::lock_guard<std::mutex> lk(mu_); ++s_.provider_runs[provider]; if (success) ++s_.provider_successes; else ++s_.provider_failures; s_.provider_total_ms += ms;
 }

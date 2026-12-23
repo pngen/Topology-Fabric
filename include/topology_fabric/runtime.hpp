@@ -41,6 +41,12 @@ class TopologyRuntime {
   std::shared_ptr<const TopologySnapshot> current() const noexcept { return current_.load(); }
   uint64_t generation() const noexcept;
 
+  // Path and ranking queries like those of query.hpp, counted in the telemetry.
+  TopologyPath path(const TopologySnapshot& snap, TopologyNodeId from, TopologyNodeId to,
+                    const CostWeights& weights = {}) const;
+  RankResult rank(const TopologySnapshot& snap, TopologyNodeId source, NodeType type,
+                  size_t max_candidates = 0, const CostWeights& weights = {}) const;
+
   TopologyDiff diff(const TopologySnapshot& before, const TopologySnapshot& after) const;
 
   std::string serialize(const TopologySnapshot& snap, bool pretty = false) const;

@@ -40,7 +40,9 @@ class Telemetry {
   void record_nodes(uint64_t count) noexcept;
   void record_edges(uint64_t count) noexcept;
   void record_node_type(NodeType t, uint64_t count) noexcept;
-  void record_provider_run(const std::string& provider, bool success, double ms) noexcept;
+  // The counts of the latest snapshot; types it no longer has are gone.
+  void record_node_types(std::unordered_map<NodeType, uint64_t> counts) noexcept;
+  void record_provider_run(const std::string& provider, bool success, double ms) noexcept;   // counts the time too
   void record_partial_discovery() noexcept;
   void record_merge_conflicts(uint64_t n) noexcept;
   void record_validation_failures(uint64_t n) noexcept;

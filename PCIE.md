@@ -17,7 +17,8 @@ The provider enumerates present PCI devices:
    CM_Get_Parent to find the parent DEVINST. The parent's instance ID (via CM_Get_Device_IDW)
    is recorded as parentOf[id].
 
-If either list call fails, the provider records a warning (winutil::last_error) and marks the
+The list can grow between the two calls, so the provider asks again when the buffer turns out too
+small. If the list cannot be read, it records a warning with the CONFIGRET value and marks the
 contribution partial.
 
 ## Classification into root / bridge / endpoint
@@ -30,27 +31,27 @@ For each PCI device the provider decides its role:
 - PCI_DEVICE: a leaf PCI function with no PCI children.
 
 Each node is contributed as ref "pci:<instance-id>", named "PCI <instance-id>", with
-native.vendor_id / device_id / subsystem_id set where parsed, native.pci_domain = 0, and
-capabilities PCI_CONNECTED | DMA_CAPABLE. Provenance is "windows.pci" /
+native.vendor_id / device_id / subsystem_id / subsystem_vendor_id set where parsed, and capabilities PCI_CONNECTED | DMA_CAPABLE. Provenance is "windows.pci" /
 "CM_Get_Device_ID_List/CM_Get_Parent" at Confidence::HIGH.
 
-## BDF and LocationInfo
+## PCI address
 
-The provider attempts to read the device's location to populate the BDF (bus/device/function).
+The bus driver reports the address of a device as two numbers, which the provider reads with
+CM_Get_DevNode_PropertyW:
 
-- get_location(dev) calls CM_Get_DevNode_PropertyW(dev, &DEVPKEY_Device_LocationInfo, ...),
-  then a second call to fetch the string, returning std::nullopt on failure.
-- parse_location parses the "bus", "device", and "function" integers out of the LocationInfo /
-  LocationPaths string.
-- If all three parse, the provider sets native.pci_bus / pci_device / pci_function; otherwise the
-  BDF fields remain unset (std::nullopt).
+- DEVPKEY_Device_BusNumber: the bus in the low eight bits, and above them the PCI segment, which
+  becomes native.pci_domain.
+- DEVPKEY_Device_Address: the device in the high and the function in the low 16 bits.
 
-Important honesty note: on the validated host, DEVPKEY_Device_LocationInfo and LocationPaths
-returned CR_NOT_FOUND, so the BDF was not surfaced for the GPU. NativeIdentity::pci_bdf_string()
-only reports a BDF when all three components are known and otherwise returns "unknown", and
-canonical_key() falls through to the next-best identity. The result is that the CUDA GPU node and
-its OS PCI node may remain separate nodes rather than being unified by BDF. This is a partial
-discovery outcome, not a bug: see LIMITATIONS.md.
+The location text (DEVPKEY_Device_LocationInfo) carries the same address in the language of the
+system, so it is not used. A device without these properties, or with values outside the PCI
+ranges, has no address: the fields stay unset, NativeIdentity::pci_bdf_string() returns "unknown",
+and canonical_key() falls through to the next-best identity. The same holds for devices behind
+virtual buses that claim one address twice.
+
+The address is what unifies a device that two providers know. The CUDA provider reports the same
+address for a GPU, so the GPU and its PCI device are one node, below its PCI bridge, with the
+vendor and device ids of the one and the capabilities of the other.
 
 ## Edges
 
@@ -60,9 +61,9 @@ For each PCI device the provider adds a CONTAINS edge:
   "pci:<child>");
 - otherwise, machine -> device ("machine:<name>" -> "pci:<device>").
 
-The machine name is obtained via GetComputerNameExA(ComputerNameDnsHostname). The same
+The machine name is the one the host provider uses (GetComputerNameExW). The same
 provenance/confidence as the nodes is used. The provider sets partial=true even on success because
-BDF (and other physical attributes) may not be resolvable on all hosts.
+it does not read link width and speed, and a device may have no address.
 
 ## What is not yet discovered
 

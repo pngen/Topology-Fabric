@@ -10,5 +10,5 @@ foreach(ex ex_discover ex_cpus ex_numa ex_pci ex_cuda ex_accel_locality ex_path
   add_executable(${ex} ${ex}.cpp)
   target_link_libraries(${ex} PRIVATE ${TF_EX_DEPS})
   target_compile_options(${ex} PRIVATE ${TOPOLOGY_FABRIC_WARNINGS})
-  target_compile_options(${ex} PRIVATE ${TOPOLOGY_FABRIC_MSVC_DISABLE})
+  target_compile_options(${ex} PRIVATE ${TOPOLOGY_FABRIC_TEST_DISABLE})
 endforeach()

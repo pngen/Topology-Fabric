@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
-#include <cstring>
+#include <unordered_map>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -27,14 +27,15 @@ namespace {
 #ifdef _WIN32
 
 
-static std::string mac_to_str(const unsigned char* addr, int len) {
-  char buf[64] = {0};
-  int pos = 0;
-  for (int i = 0; i < len; ++i) {
-    pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "%02x", addr[i]);
-    if (i + 1 < len) buf[pos++] = ':';
+static std::string mac_of(const IP_ADAPTER_ADDRESSES& a) {
+  std::string out;
+  for (ULONG i = 0; i < a.PhysicalAddressLength && i < MAX_ADAPTER_ADDRESS_LENGTH; ++i) {
+    char byte[4];
+    std::snprintf(byte, sizeof(byte), "%02x", static_cast<unsigned>(a.PhysicalAddress[i]));
+    if (i) out += ':';
+    out += byte;
   }
-  return std::string(buf);
+  return out;
 }
 
 class NetworkProvider : public TopologyProvider {
@@ -46,13 +47,27 @@ class NetworkProvider : public TopologyProvider {
     c.provider = name(); c.version = version();
     mark_available(true);
     auto prov = Provenance::discovered("windows.network", "GetAdaptersAddresses", Confidence::HIGH, "10.0");
-    ULONG size = 0;
-    DWORD r = ::GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, nullptr, &size);
-    if (r != ERROR_BUFFER_OVERFLOW || size == 0) { c.warnings.push_back("GetAdaptersAddresses enumeration empty"); c.partial = true; c.success = false; return c; }
-    std::vector<unsigned char> buf(size);
-    auto* aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
-    r = ::GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, aa, &size);
-    if (r != ERROR_SUCCESS) { c.warnings.push_back("GetAdaptersAddresses failed"); c.partial = true; c.success = false; return c; }
+    // The list may grow between asking for its size and reading it.
+    std::vector<unsigned char> buf(16 * 1024);
+    PIP_ADAPTER_ADDRESSES aa = nullptr;
+    DWORD r = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 8 && r == ERROR_BUFFER_OVERFLOW; ++attempt) {
+      ULONG size = static_cast<ULONG>(buf.size());
+      aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
+      r = ::GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, aa, &size);
+      if (r == ERROR_BUFFER_OVERFLOW) buf.resize(size);
+    }
+    if (r == ERROR_NO_DATA) aa = nullptr;   // no adapter is an answer, too
+    else if (r != ERROR_SUCCESS) {
+      c.warnings.push_back("GetAdaptersAddresses failed (error " + std::to_string(r) + ")");
+      c.partial = true; c.success = false; return c;
+    }
+
+    // A virtual switch, a team or a VLAN shares the address of its adapter. A
+    // shared address names no single one of them, so those go by their name.
+    std::unordered_map<std::string, int> adaptersWith;
+    for (auto* a = aa; a; a = a->Next)
+      if (a->IfType != IF_TYPE_SOFTWARE_LOOPBACK) ++adaptersWith[mac_of(*a)];
 
     for (auto* a = aa; a; a = a->Next) {
       if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
@@ -64,12 +79,15 @@ class NetworkProvider : public TopologyProvider {
       n.type = NodeType::NETWORK_INTERFACE;
       n.name = name;
       n.native.network_interface_name = name;
-      if (a->PhysicalAddressLength <= 32)
-        n.native.network_hardware_id = mac_to_str(a->PhysicalAddress, static_cast<int>(a->PhysicalAddressLength));
+      const std::string mac = mac_of(*a);
+      if (adaptersWith[mac] == 1) n.native.network_hardware_id = mac;
+      else if (!mac.empty()) n.properties.emplace("network.shared_mac", PropertyValue(mac));
       n.provenance = prov;
-      n.capabilities = Capability::NETWORK_CONNECTED | Capability::DMA_CAPABLE;
+      n.capabilities = Capability::NETWORK_CONNECTED;
+      // A tunnel has no hardware that could transfer anything.
+      if (a->IfType != IF_TYPE_TUNNEL && !mac.empty()) n.capabilities = n.capabilities | Capability::DMA_CAPABLE;
       n.properties.emplace("network.ifindex", PropertyValue(static_cast<int64_t>(a->IfIndex)));
-      n.properties.emplace("network.mtu", PropertyValue(static_cast<int64_t>(a->Ipv4Metric == 0 ? a->Mtu : a->Mtu)));
+      n.properties.emplace("network.mtu", PropertyValue(static_cast<int64_t>(a->Mtu)));
       n.properties.emplace("network.oper_status", PropertyValue(static_cast<int64_t>(a->OperStatus)));
       n.properties.emplace("network.type", PropertyValue(static_cast<int64_t>(a->IfType)));
       if (!desc.empty()) n.properties.emplace("network.description", PropertyValue(desc));

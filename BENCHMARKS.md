@@ -18,7 +18,7 @@ measures:
 - serialize / deserialize — serialize_snapshot_json to a string, then
   deserialize_snapshot_json back (reports the serialized byte size).
 - diff — compare_snapshots between two equivalent-built graphs.
-- validate — b->validation().ok on the freshly built graph.
+- build — building one of these graphs, which validates it.
 
 Practical guidance: the graph benchmark reports per-operation wall-clock ms for each of these at
 each node count. Expect path_query and rank to grow with graph size, while node_lookup stays

@@ -29,7 +29,7 @@ This produces:
 
 - topology_fabric static library (TopologyFabric::topology_fabric).
 - topology-fabric CLI.
-- tf_tests test executable.
+- tf_tests and tf_cli_tests test executables.
 - 14 ex_* examples.
 - 2 tf_bench_* benchmarks.
 
@@ -49,7 +49,8 @@ This produces:
     # or directly
     build/tests/Release/tf_tests.exe
 
-There are 78 test cases. A clean run must print "0 failure(s)" and exit 0. The suite includes
+A clean run must print "0 failure(s)" and exit 0. Named cases can be run alone, as in
+tf_tests.exe path_direct. The suite includes
 property tests (deterministic PRNG), adversarial tests, and concurrency tests; there are no test
 timeouts.
 
@@ -73,8 +74,9 @@ timeouts.
 ## Warning policy
 
 The build compiles with /W4 /WX on MSVC and -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
-on GCC/Clang, with a small MSVC suppression list for known-benign system/CUDA-header codes. A pull
-request must build with **zero warnings**. If you need to suppress a specific warning, justify it in
+on GCC/Clang (-Wshadow=local on GCC). The library and the CLI suppress nothing; tests, examples and
+benchmarks are built without C4244 (MSVC), and without the warnings for omitted initializers and
+sign conversions (GCC/Clang). A pull request must build with **zero warnings**. If you need to suppress a specific warning, justify it in
 the CMake list rather than disabling the policy globally.
 
 ## Adding a provider
@@ -92,7 +94,7 @@ the CMake list rather than disabling the policy globally.
 ## Adding a query or cost term
 
 1. Add the function/struct to query.hpp and implement in the matching src/core/*.cpp.
-2. If you add a CostWeights field, update the defaults, edge_traversal_cost, and cost_breakdown, and
+2. If you add a CostWeights field, update the defaults, add_edge_terms, and explain, and
    add a serialization/persistence path if appropriate.
 3. Add tests that assert determinism and that a monotone policy stays behave.
 
@@ -106,7 +108,7 @@ implementation; read the header and the .cpp before writing.
 ## Pull request checklist
 
 - Builds clean in Debug and Release with zero warnings.
-- All 78 existing tests pass; new tests cover your change.
+- All existing tests pass; new tests cover your change.
 - Public headers are self-contained; no new unbounded inputs.
 - Determinism preserved (identical inputs yield identical outputs).
 - Provenance / confidence added for any new fact.

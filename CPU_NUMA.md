@@ -7,8 +7,8 @@ implemented in src/providers/cpu_numa.cpp and src/providers/host.cpp.
 
 The host provider creates the MACHINE node. It uses:
 
-- GetComputerNameExA(ComputerNameDnsHostname) for the machine name, falling back to
-  GetComputerNameA.
+- GetComputerNameExW(ComputerNameDnsHostname) for the machine name, falling back to
+  GetComputerNameW. All providers use this one name for the machine.
 - RtlGetVersion (loaded from ntdll.dll) for an accurate OS version string, e.g.
   "windows 10.0.26100" (major.minor.build). If RtlGetVersion is unavailable the os string stays
   "windows".
@@ -28,11 +28,14 @@ NUMA_LOCAL | SHARED_MEMORY. Properties recorded:
 ## CPU / NUMA facts (cpu_numa provider)
 
 The cpu_numa provider calls GetLogicalProcessorInformationEx(RelationAll) once to get the full
-buffer, then walks the returned records, dispatching on p->Relationship:
+buffer (again when it grew in between), then walks the returned records, dispatching on
+p->Relationship:
 
 - RelationProcessorCore: pushes the core's GROUP_AFFINITY masks into a cores list.
 - RelationProcessorPackage: pushes the package's group masks into packages.
 - RelationNumaNode: pushes the node's group masks and its NodeNumber into numa and numaNumbers.
+  Where Windows also answers RelationNumaNodeEx, those records replace these: they name every
+  processor group of a node, and not only its primary one.
 
 If the API returns no bytes or fails, the provider records a warning (winutil::last_error) and
 marks the contribution partial.
@@ -71,7 +74,7 @@ because the relationship is directly observed.
 
 ## Group affinity representation
 
-The provider uses GROUP_AFFINITY to map a core/package/nuuma to its container. A core's group
+The provider uses GROUP_AFFINITY to map a core/package/NUMA node to its container. A core's group
 mask is matched bit-by-bit against the package and NUMA masks via package_of / numa_of, which
 scan the packages and numa lists for a group + mask that contains the given group + bit. This
 lets the provider attribute each logical processor to a package and a NUMA node on systems with

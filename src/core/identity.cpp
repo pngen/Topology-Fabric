@@ -1,24 +1,17 @@
 
 #include "topology_fabric/identity.hpp"
-#include <sstream>
-#include <iomanip>
+#include <cstdio>
 
 namespace topology_fabric {
 
 std::string NativeIdentity::pci_bdf_string() const {
   // Only report a BDF when all components are actually known. Never fabricate one.
   if (!pci_bus || !pci_device || !pci_function) return std::string("unknown");
-  uint16_t domain = pci_domain.value_or(0);
-  uint16_t bus = *pci_bus;
-  uint16_t dev = *pci_device;
-  uint16_t fn = *pci_function;
-  std::ostringstream os;
-  os << std::hex << std::setfill('0')
-     << std::setw(4) << domain << ':'
-     << std::setw(2) << bus << ':'
-     << std::setw(2) << dev << '.'
-     << std::setw(1) << fn;
-  return os.str();
+  char bdf[32];
+  std::snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.%x", static_cast<unsigned>(pci_domain.value_or(0)),
+                static_cast<unsigned>(*pci_bus), static_cast<unsigned>(*pci_device),
+                static_cast<unsigned>(*pci_function));
+  return bdf;
 }
 
 std::string NativeIdentity::canonical_key() const {

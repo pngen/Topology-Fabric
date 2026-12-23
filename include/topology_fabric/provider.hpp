@@ -1,6 +1,7 @@
 
 // TopologyFabric/provider.hpp - discovery provider interface and contribution model.
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 #include "topology_fabric/types.hpp"
@@ -74,7 +75,7 @@ class TopologyProvider {
  protected:
   void mark_available(bool a) noexcept { available_ = a; }
  private:
-  bool available_ = true;
+  std::atomic<bool> available_{true};   // read by other threads during a discovery
 };
 
 }  // namespace topology_fabric

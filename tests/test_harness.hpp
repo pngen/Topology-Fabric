@@ -32,9 +32,18 @@ inline void fail(const char* file, int line, const std::string& msg) {
   std::fprintf(stderr, "  FAIL %s:%d: %s\n", file, line, msg.c_str());
 }
 
-inline int run_all() {
-  int ran = 0;
+// Runs the named cases, or all of them without a name.
+inline int run_all(const std::vector<std::string>& names = {}) {
+  size_t ran = 0;
+  for (const auto& name : names) {
+    bool known = false;
+    for (auto& t : registry()) known = known || t.name == name;
+    if (!known) { ++failures(); std::fprintf(stderr, "  FAIL no test case is named %s\n", name.c_str()); }
+  }
   for (auto& t : registry()) {
+    bool wanted = names.empty();
+    for (const auto& name : names) wanted = wanted || t.name == name;
+    if (!wanted) continue;
     std::fprintf(stderr, "[ RUN ] %s\n", t.name.c_str());
     int before = failures();
     try {
@@ -50,7 +59,7 @@ inline int run_all() {
     else std::fprintf(stderr, "[FAIL ] %s\n", t.name.c_str());
     ++ran;
   }
-  std::fprintf(stderr, "\n%zu test(s) ran, %d failure(s)\n", registry().size(), failures());
+  std::fprintf(stderr, "\n%zu test(s) ran, %d failure(s)\n", ran, failures());
   return failures() == 0 ? 0 : 1;
 }
 

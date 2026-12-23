@@ -52,10 +52,11 @@ AMD Ryzen host) it performs **real** topology discovery:
 
 - **Host**: machine identity, OS version, 16 logical processors, 8 physical cores, 1 CPU package,
   1 NUMA node + host memory domain, memory totals.
-- **PCIe**: hierarchy via the Windows Configuration Manager (root/bridge/endpoint, vendor/device ids).
+- **PCIe**: hierarchy via the Windows Configuration Manager (root/bridge/endpoint, vendor/device ids,
+  PCI addresses). A GPU and its PCI device are one node below its PCI bridge.
 - **CUDA**: NVIDIA GeForce RTX 5090 discovered via the **CUDA driver API** (dynamic nvcuda.dll loading):
   ordinal 0, PCI bus 0000:01:00.0, UUID, compute capability 12.0, unified addressing, managed memory,
-  async engines, pageable/host-mapping capabilities.
+  concurrent managed access, async engines, pageable/host-mapping capabilities.
 - **Storage**: logical volumes (C:, E:, ...) with capacity/filesystem.
 - **Network**: interfaces with addresses, MAC, MTU, operational state.
 
@@ -83,7 +84,7 @@ cmake --build build --config Debug
 ```
 
 Produces: topology_fabric static lib (TopologyFabric::topology_fabric), topology-fabric CLI,
-tf_tests, 14 ex_* examples, 2 tf_bench_* benchmarks. Zero warnings (/W4 /WX on MSVC).
+tf_tests, tf_cli_tests, 14 ex_* examples, 2 tf_bench_* benchmarks. Zero warnings (/W4 /WX on MSVC).
 
 ### Run the tests
 
@@ -102,8 +103,12 @@ topology-fabric info|discover|nodes|edges|devices|cpus|numa|pci|accelerators|sto
               path|distance|rank|explain|snapshot|diff|validate|measure|stats|selftest|benchmark [--json]
 ```
 
-Examples: discover, accelerators, pci, path --from <id> --to <id>, rank --source <id>
---type accelerator, snapshot --json, validate, selftest.
+Examples: discover, accelerators, pci, path --from <id|name> --to <id|name>, rank --source <id|name>
+--type accelerator --max 4, snapshot --json, validate, selftest.
+
+A node is named by its id, its whole name, or a part of its name that no other node has
+(`--from "CPU 0"`). `--json` works with every command. Exit codes: 0 done, 1 failed or no path,
+2 wrong command line, 3 snapshot not valid (`validate`). Errors go to stderr.
 
 ---
 

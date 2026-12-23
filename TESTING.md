@@ -1,8 +1,9 @@
 # Testing
 
-Topology Fabric uses a small dependency-free test harness (tests/test_harness.hpp) and a single
-`tf_tests` executable. As of 1.0.0 there are **78 passing test cases**. This document describes
-the suites, the methodology, and the guarantees the tests provide.
+Topology Fabric uses a small dependency-free test harness (tests/test_harness.hpp) and two
+executables: `tf_tests` (110 cases for the library and the discovery) and `tf_cli_tests` (9 cases
+that run the command-line program). This document describes the suites, the methodology, and the
+guarantees the tests provide.
 
 ## Running the tests
 
@@ -11,8 +12,9 @@ Configure and build as in CONTRIBUTING.md, then:
     cmake -S . -B build -G "Visual Studio 17 2022" -A x64
     cmake --build build --config Release
     ctest --test-dir build -C Release
-    # or directly
+    # or directly, all cases or the named ones
     build/tests/Release/tf_tests.exe
+    build/tests/Release/tf_tests.exe path_direct path_no_route
 
 The harness prints each test as it runs, reports failures to stderr, and returns 0 only when all
 tests pass. There are **no test timeouts** configured; every test completes deterministically.
@@ -20,8 +22,9 @@ tests pass. There are **no test timeouts** configured; every test completes dete
 ## The harness
 
 test_harness.hpp defines the TF_TEST(name) registration macro, the ASSERT / ASSERT_EQ /
-ASSERT_NEAR / ASSERT_THROWS macros, and run_all(). The main() in test_main.cpp simply calls
-tf_test::run_all(). A thrown exception in a test is caught and counted as a failure, never as a
+ASSERT_NEAR / ASSERT_THROWS macros, and run_all(names). The main() in test_main.cpp passes its
+arguments to tf_test::run_all(), which runs the named cases, or all of them without a name. A name
+that no case has is a failure. A thrown exception in a test is caught and counted as a failure, never as a
 crash that would terminate the runner.
 
 ## Test suites
@@ -43,6 +46,8 @@ crash that would terminate the runner.
 | test_adversarial.cpp | duplicate ids, oversized counts, malformed JSON, bogus BDF/NUMA, negative/NaN cost, forged/stale ids, deep nesting |
 | test_import.cpp | marks synthetic, rejects malformed/wrong-format/empty, two-GPU topology import |
 | test_validation.cpp | dangling edge, containment cycle, self-containment, duplicate native identity, unknown-type warns |
+| test_resilience.cpp | defects found by an audit: JSON grammar, Unicode and locale, strict import, bounds, merge by provider, diff text, path classes and confidence, cost totals, provider exceptions, telemetry, PCI addresses of this machine |
+| test_cli.cpp | exit codes, unknown commands and options, missing and wrong values, names outside ASCII, JSON output |
 
 ## Property tests with deterministic PRNG
 

@@ -70,7 +70,8 @@ Use the ranking and cost surface to order candidate placements:
 ### For explanation / debugging
 
 - explain(snap, source, destination, weights) — Explanation with path_class, locality, cost
-  breakdown, and an ordered list of ExplanationFactor entries plus a summary.
+  breakdown, and an ordered list of ExplanationFactor entries plus a summary; found is false when
+  nothing connects the two.
 
 ## What facts each provider contributes (for consumers that filter by source)
 
@@ -78,7 +79,7 @@ Use the ranking and cost surface to order candidate placements:
 |----------|------------------------|--------------------|
 | host | MACHINE | os.version, machine.name, processor.logical_count/group_count, memory.* |
 | cpu_numa | NUMA_NODE, HOST_MEMORY_DOMAIN, CPU_PACKAGE, CPU_CORE, CPU_THREAD | native numa/package/core/group; LOCAL_TO, CONTAINS edges |
-| pci | PCI_ROOT, PCI_BRIDGE, PCI_DEVICE | vendor/device/subsystem id, optional BDF; CONTAINS edges |
+| pci | PCI_ROOT, PCI_BRIDGE, PCI_DEVICE | vendor/device/subsystem id, PCI address; CONTAINS edges |
 | cuda | ACCELERATOR, ACCELERATOR_MEMORY_DOMAIN | cuda.ordinal, compute_capability_*, cuda.total_memory, cuda.uuid; PEER_TO edges |
 | storage | STORAGE_DEVICE | storage.letter, total/free bytes, filesystem, volume_label |
 | network | NETWORK_INTERFACE | network.ifindex, mtu, oper_status, type, addresses, description |

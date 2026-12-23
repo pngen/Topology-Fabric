@@ -6,24 +6,33 @@
 
 namespace topology_fabric {
 
-static bool edge_type_matches(EdgeType want, EdgeType got) {
-  return want == got;
+namespace {
+
+// The far ends of the edges of a type that lead to (up) or from (down) a node.
+// The adjacency of a node lists its edges in snapshot order; an edge of a node
+// to itself is listed twice in a row and counts once.
+std::vector<TopologyNodeId> ends(const TopologySnapshot& snap, TopologyNodeId id, EdgeType type, bool up) {
+  std::vector<TopologyNodeId> out;
+  const size_t none = snap.edge_count();
+  size_t last = none;
+  for (const auto& ref : snap.adjacency(id)) {
+    if (ref.edge_index == last) continue;
+    last = ref.edge_index;
+    const auto& e = snap.edge(ref.edge_index);
+    if (e.type != type) continue;
+    if (up ? e.target == id : e.source == id) out.push_back(up ? e.source : e.target);
+  }
+  return out;
 }
 
+}  // namespace
+
 std::vector<TopologyNodeId> parents(const TopologySnapshot& snap, TopologyNodeId id, EdgeType type) {
-  std::vector<TopologyNodeId> out;
-  for (const auto& e : snap.edges())
-    if (edge_type_matches(type, e.type) && e.target == id)
-      out.push_back(e.source);
-  return out;
+  return ends(snap, id, type, true);
 }
 
 std::vector<TopologyNodeId> children(const TopologySnapshot& snap, TopologyNodeId id, EdgeType type) {
-  std::vector<TopologyNodeId> out;
-  for (const auto& e : snap.edges())
-    if (edge_type_matches(type, e.type) && e.source == id)
-      out.push_back(e.target);
-  return out;
+  return ends(snap, id, type, false);
 }
 
 std::vector<TopologyNodeId> ancestors(const TopologySnapshot& snap, TopologyNodeId id, EdgeType type) {
@@ -70,17 +79,18 @@ std::vector<TopologyNodeId> neighbors(const TopologySnapshot& snap, TopologyNode
 }
 
 TopologyNodeId root_ancestor(const TopologySnapshot& snap, TopologyNodeId id, NodeType root_type) {
-  TopologyNodeId cur = id;
-  std::unordered_set<TopologyNodeId> seen;
-  while (cur != kNullNodeId && snap.find_node(cur)) {
-    if (snap.node(cur).type == root_type) return cur;
-    if (!seen.insert(cur).second) break;  // cycle guard
-    auto ps = parents(snap, cur, EdgeType::CONTAINS);
-    if (ps.empty()) {
-      // Fall back to any CONTAINS parent (e.g., machine holds cpu package).
-      break;
-    }
-    cur = ps.front();
+  // Containment is a graph, not a tree: a node can have several parents, and
+  // any of them can lead to the root. The nearest one wins.
+  std::unordered_set<TopologyNodeId> seen{id};
+  std::deque<TopologyNodeId> queue{id};
+  while (!queue.empty()) {
+    const TopologyNodeId cur = queue.front();
+    queue.pop_front();
+    const TopologyNode* n = snap.find_node(cur);
+    if (!n) continue;
+    if (n->type == root_type) return cur;
+    for (auto p : parents(snap, cur, EdgeType::CONTAINS))
+      if (seen.insert(p).second) queue.push_back(p);
   }
   return kNullNodeId;
 }

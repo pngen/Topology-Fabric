@@ -7,11 +7,11 @@
 #include <map>
 #include <stdexcept>
 #include <memory>
+#include <charconv>
 #include <cmath>
-#include <cerrno>
-#include <cstdio>
-#include <cstdlib>
 #include <limits>
+#include <string_view>
+#include <system_error>
 #include <algorithm>
 
 namespace topology_fabric::json {
@@ -90,11 +90,21 @@ class Value {
       default: return 0.0;
     }
   }
+  // Integer access. A value outside the int64 range is limited to that range;
+  // a fraction is cut off; NaN is 0.
   int64_t integer() const {
+    constexpr int64_t lo = (std::numeric_limits<int64_t>::min)();
+    constexpr int64_t hi = (std::numeric_limits<int64_t>::max)();
     switch (kind()) {
       case Kind::Int: return as_int();
-      case Kind::Uint: return static_cast<int64_t>(as_uint());
-      case Kind::Double: return static_cast<int64_t>(as_double());
+      case Kind::Uint: return as_uint() > static_cast<uint64_t>(hi) ? hi : static_cast<int64_t>(as_uint());
+      case Kind::Double: {
+        const double d = as_double();
+        if (std::isnan(d)) return 0;
+        if (d <= -9223372036854775808.0) return lo;
+        if (d >= 9223372036854775808.0) return hi;
+        return static_cast<int64_t>(d);
+      }
       default: return 0;
     }
   }
@@ -111,6 +121,20 @@ enum class ParseError : uint8_t {
   None, UnexpectedChar, UnexpectedEnd, TrailGarbage, DepthExceeded, SizeExceeded,
   InvalidNumber, InvalidEscape, InvalidUtf8
 };
+inline const char* describe(ParseError e) noexcept {
+  switch (e) {
+    case ParseError::None: return "no error";
+    case ParseError::UnexpectedChar: return "unexpected character";
+    case ParseError::UnexpectedEnd: return "unexpected end of the text";
+    case ParseError::TrailGarbage: return "trailing garbage after JSON value";
+    case ParseError::DepthExceeded: return "values are nested too deeply";
+    case ParseError::SizeExceeded: return "a size bound is exceeded";
+    case ParseError::InvalidNumber: return "invalid number";
+    case ParseError::InvalidEscape: return "invalid escape in string";
+    case ParseError::InvalidUtf8: return "invalid UTF-8 in string";
+  }
+  return "unknown error";
+}
 struct ParseResult {
   Value value;
   ParseError error = ParseError::None;
@@ -132,6 +156,51 @@ inline void skip_ws(const char* p, size_t len, size_t& i) {
 }
 inline bool is_digit(char c) { return c >= '0' && c <= '9'; }
 
+// Length of the well-formed UTF-8 sequence that starts at `at` (1..4), or 0.
+inline size_t utf8_sequence(const char* p, size_t len, size_t at) noexcept {
+  auto byte = [&](size_t i) { return static_cast<unsigned char>(p[i]); };
+  const unsigned char b0 = byte(at);
+  size_t n = 0;
+  uint32_t cp = 0;
+  if (b0 < 0x80) return 1;
+  if (b0 >= 0xC2 && b0 <= 0xDF) { n = 2; cp = b0 & 0x1Fu; }
+  else if (b0 >= 0xE0 && b0 <= 0xEF) { n = 3; cp = b0 & 0x0Fu; }
+  else if (b0 >= 0xF0 && b0 <= 0xF4) { n = 4; cp = b0 & 0x07u; }
+  else return 0;
+  if (at + n > len) return 0;
+  for (size_t i = 1; i < n; ++i) {
+    if ((byte(at + i) & 0xC0u) != 0x80u) return 0;
+    cp = (cp << 6) | (byte(at + i) & 0x3Fu);
+  }
+  if (n == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) return 0;   // overlong / surrogate
+  if (n == 4 && (cp < 0x10000u || cp > 0x10FFFFu)) return 0;                   // overlong / out of range
+  return n;
+}
+
+// Reads the text of a JSON number. Never depends on the locale of the process.
+// A magnitude beyond the range of a double is infinite, one below it is zero.
+inline double to_double(std::string_view tok) noexcept {
+  double d = 0.0;
+  if (std::from_chars(tok.data(), tok.data() + tok.size(), d).ec == std::errc{}) return d;
+  // Out of range: the position of the first digit that counts says which way.
+  const bool neg = tok.front() == '-';
+  const size_t e = tok.find_first_of("eE");
+  const std::string_view mant = tok.substr(neg ? 1 : 0, e == std::string_view::npos ? e : e - (neg ? 1 : 0));
+  const size_t point = (std::min)(mant.find('.'), mant.size());
+  const size_t first = (std::min)(mant.find_first_of("123456789"), mant.size());
+  long long exp10 = 0;
+  if (e != std::string_view::npos) {
+    size_t i = e + 1;
+    const bool down = i < tok.size() && tok[i] == '-';
+    if (i < tok.size() && (tok[i] == '-' || tok[i] == '+')) ++i;
+    for (; i < tok.size() && exp10 < 1'000'000'000'000LL; ++i) exp10 = exp10 * 10 + (tok[i] - '0');
+    if (down) exp10 = -exp10;
+  }
+  const bool large = static_cast<long long>(point) - static_cast<long long>(first) + exp10 > 0;
+  const double r = large ? std::numeric_limits<double>::infinity() : 0.0;
+  return neg ? -r : r;
+}
+
 class Parser {
  public:
   Parser(const char* data, size_t len, ParseOptions opt)
@@ -140,7 +209,8 @@ class Parser {
   ParseResult parse() {
     Value v;
     auto r = parse_value(v, 0);
-    if (r != ParseError::None) return {Value{}, r, pos_, msg_};
+    if (r != ParseError::None)
+      return {Value{}, r, pos_, (msg_.empty() ? std::string(describe(r)) : msg_) + " at offset " + std::to_string(pos_)};
     skip_ws(p_, len_, pos_);
     if (pos_ != len_) return {Value{}, ParseError::TrailGarbage, pos_, "trailing garbage after JSON value"};
     return {std::move(v), ParseError::None, pos_, {}};
@@ -182,24 +252,13 @@ class Parser {
     pos_ += n; return true;
   }
 
-  // Length of the well-formed UTF-8 sequence that starts at `at` (2..4), or 0.
-  size_t utf8_sequence(size_t at) const {
-    auto byte = [&](size_t i) { return static_cast<unsigned char>(p_[i]); };
-    const unsigned char b0 = byte(at);
-    size_t n = 0;
-    uint32_t cp = 0;
-    if (b0 >= 0xC2 && b0 <= 0xDF) { n = 2; cp = b0 & 0x1Fu; }
-    else if (b0 >= 0xE0 && b0 <= 0xEF) { n = 3; cp = b0 & 0x0Fu; }
-    else if (b0 >= 0xF0 && b0 <= 0xF4) { n = 4; cp = b0 & 0x07u; }
-    else return 0;
-    if (at + n > len_) return 0;
-    for (size_t i = 1; i < n; ++i) {
-      if ((byte(at + i) & 0xC0u) != 0x80u) return 0;
-      cp = (cp << 6) | (byte(at + i) & 0x3Fu);
-    }
-    if (n == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) return 0;   // overlong / surrogate
-    if (n == 4 && (cp < 0x10000u || cp > 0x10FFFFu)) return 0;                   // overlong / out of range
-    return n;
+  // Reads the four hex digits of a \u escape; pos_ is at the 'u'.
+  bool parse_hex4(uint32_t& cp) {
+    if (pos_ + 5 > len_) return fail(ParseError::UnexpectedEnd, "truncated \\u escape");
+    if (std::from_chars(p_ + pos_ + 1, p_ + pos_ + 5, cp, 16).ptr != p_ + pos_ + 5)
+      return fail(ParseError::InvalidEscape, "invalid \\u escape");
+    pos_ += 5;
+    return true;
   }
 
   // Every way a string can fail sets the error: a caller that sees `false`
@@ -225,10 +284,17 @@ class Parser {
           case 'r': buf.push_back('\r'); ++pos_; break;
           case 't': buf.push_back('\t'); ++pos_; break;
           case 'u': {
-            if (pos_ + 5 > len_) return fail(ParseError::UnexpectedEnd, "truncated \\u escape");
             uint32_t cp = 0;
-            for (int k = 0; k < 4; ++k) { char h = p_[pos_ + 1 + k]; uint32_t d; if (h>='0'&&h<='9') d=h-'0'; else if (h>='a'&&h<='f') d=h-'a'+10; else if (h>='A'&&h<='F') d=h-'A'+10; else return fail(ParseError::InvalidEscape, "invalid \\u escape"); cp = cp*16 + d; }
-            pos_ += 5;
+            if (!parse_hex4(cp)) return false;
+            // Characters beyond U+FFFF are written as a pair of surrogates.
+            // Half a pair is no character.
+            if (cp >= 0xD800u && cp <= 0xDFFFu) {
+              uint32_t low = 0;
+              const bool pair = cp <= 0xDBFFu && pos_ + 1 < len_ && p_[pos_] == '\\' && p_[pos_ + 1] == 'u';
+              if (pair) { ++pos_; if (!parse_hex4(low)) return false; }
+              if (low < 0xDC00u || low > 0xDFFFu) return fail(ParseError::InvalidEscape, "unpaired surrogate in \\u escape");
+              cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+            }
             append_utf8(buf, cp);
             break;
           }
@@ -238,10 +304,12 @@ class Parser {
       } else if (static_cast<unsigned char>(c) >= 0x80) {
         // The writer emits strings as they are, so text outside ASCII arrives
         // as raw UTF-8. It is accepted when it is well formed.
-        const size_t n = utf8_sequence(pos_);
+        const size_t n = utf8_sequence(p_, len_, pos_);
         if (n == 0) return fail(ParseError::InvalidUtf8, "invalid UTF-8 in string");
         buf.append(p_ + pos_, n); pos_ += n;
         if (buf.size() > opt_.max_string_bytes) return fail(ParseError::SizeExceeded, "string exceeds the size bound");
+      } else if (static_cast<unsigned char>(c) < 0x20) {
+        return fail(ParseError::UnexpectedChar, "unescaped control character in string");
       } else {
         buf.push_back(c); ++pos_;
         if (buf.size() > opt_.max_string_bytes) return fail(ParseError::SizeExceeded, "string exceeds the size bound");
@@ -257,42 +325,46 @@ class Parser {
     else { s.push_back(static_cast<char>(0xF0 | (cp >> 18))); s.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F))); s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); s.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
   }
 
-  ParseError parse_number(Value& out) {
-    size_t start = pos_;
-    if (p_[pos_] == '+' || p_[pos_] == 'I' || p_[pos_] == 'N') {
-      bool neg = false;
-      if (p_[pos_] == '-') { neg = true; ++pos_; }
-      if (pos_ + 3 <= len_ && (match("NaN") || match("nan"))) { if (opt_.allow_nan_inf) { out = Value(neg ? -std::numeric_limits<double>::quiet_NaN() : std::numeric_limits<double>::quiet_NaN()); return ParseError::None; } return ParseError::InvalidNumber; }
-      if (pos_ + 3 <= len_ && (match("Inf") || match("inf"))) { if (opt_.allow_nan_inf) { out = Value(neg ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity()); return ParseError::None; } return ParseError::InvalidNumber; }
-      return ParseError::InvalidNumber;
-    }
-    if (p_[pos_] == '-') ++pos_;
-    bool isDouble = false;
+  // Reads one or more digits.
+  bool digits() {
+    const size_t start = pos_;
     while (pos_ < len_ && is_digit(p_[pos_])) ++pos_;
-    if (pos_ < len_ && p_[pos_] == '.') { isDouble = true; ++pos_; while (pos_ < len_ && is_digit(p_[pos_])) ++pos_; }
-    if (pos_ < len_ && (p_[pos_] == 'e' || p_[pos_] == 'E')) { isDouble = true; ++pos_; if (pos_ < len_ && (p_[pos_]=='+'||p_[pos_]=='-')) ++pos_; while (pos_ < len_ && is_digit(p_[pos_])) ++pos_; }
-    if (pos_ == start) return ParseError::InvalidNumber;
-    std::string tok(p_ + start, pos_ - start);
-    if (isDouble) {
-      char* end = nullptr; double d = std::strtod(tok.c_str(), &end);
-      if (end != tok.c_str() + tok.size()) return ParseError::InvalidNumber;
-      out = Value(d);
-    } else {
-      // An integer that does not fit is rejected, never clamped. Non-negative
-      // values use the whole unsigned range, so every uint64 the writer emits
-      // reads back as written.
-      char* end = nullptr;
-      errno = 0;
-      if (tok[0] == '-') {
-        long long ll = std::strtoll(tok.c_str(), &end, 10);
-        if (end != tok.c_str() + tok.size() || errno == ERANGE) return ParseError::InvalidNumber;
-        out = Value(static_cast<int64_t>(ll));
-      } else {
-        unsigned long long ull = std::strtoull(tok.c_str(), &end, 10);
-        if (end != tok.c_str() + tok.size() || errno == ERANGE) return ParseError::InvalidNumber;
-        out = Value(static_cast<uint64_t>(ull));
-      }
+    return pos_ != start;
+  }
+
+  ParseError parse_number(Value& out) {
+    const size_t start = pos_;
+    const bool neg = p_[pos_] == '-';
+    if (neg) ++pos_;
+    if (pos_ < len_ && (p_[pos_] == 'I' || p_[pos_] == 'N')) {
+      using lim = std::numeric_limits<double>;
+      const bool nan = match("NaN");
+      if ((!nan && !match("Infinity") && !match("Inf")) || !opt_.allow_nan_inf) return ParseError::InvalidNumber;
+      const double d = nan ? lim::quiet_NaN() : lim::infinity();
+      out = Value(neg ? -d : d);
+      return ParseError::None;
     }
+    bool isDouble = false;
+    const size_t whole = pos_;
+    if (!digits()) return ParseError::InvalidNumber;
+    if (p_[whole] == '0' && pos_ - whole > 1) return ParseError::InvalidNumber;   // a leading zero
+    if (pos_ < len_ && p_[pos_] == '.') { isDouble = true; ++pos_; if (!digits()) return ParseError::InvalidNumber; }
+    if (pos_ < len_ && (p_[pos_] == 'e' || p_[pos_] == 'E')) {
+      isDouble = true; ++pos_;
+      if (pos_ < len_ && (p_[pos_] == '+' || p_[pos_] == '-')) ++pos_;
+      if (!digits()) return ParseError::InvalidNumber;
+    }
+    const std::string_view tok(p_ + start, pos_ - start);
+    if (isDouble) { out = Value(to_double(tok)); return ParseError::None; }
+    // An integer that does not fit is rejected, never clamped. Non-negative
+    // values use the whole unsigned range, so every uint64 the writer emits
+    // reads back as written.
+    int64_t i = 0;
+    uint64_t u = 0;
+    const std::errc ec = neg ? std::from_chars(tok.data(), tok.data() + tok.size(), i).ec
+                             : std::from_chars(tok.data(), tok.data() + tok.size(), u).ec;
+    if (ec != std::errc{}) return ParseError::InvalidNumber;
+    out = neg ? Value(i) : Value(u);
     return ParseError::None;
   }
 
@@ -373,17 +445,26 @@ inline void write_value(const Value& v, std::string& out, WriteMode mode, int de
       if (std::isinf(d)) { if (d > 0) out += "1e9999"; else out += "-1e9999"; break; }
       // The shortest text that reads back as the same double, always in a
       // form the parser reads as a double, so value and type both survive a
-      // round trip.
+      // round trip, whatever locale the process has set.
       char num[40];
-      std::snprintf(num, sizeof(num), "%.15g", d);
-      if (std::strtod(num, nullptr) != d) std::snprintf(num, sizeof(num), "%.17g", d);
-      std::string s = num;
+      std::string s(num, std::to_chars(num, num + sizeof(num), d).ptr);
       if (s.find_first_of(".eE") == std::string::npos) s += ".0";
       out += s; break;
     }
     case Value::Kind::String: {
+      // The output is always valid JSON: bytes that are no UTF-8 are written
+      // as U+FFFD, the replacement character.
+      const std::string& s = v.as_string();
       out.push_back('"');
-      for (char c : v.as_string()) {
+      for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (static_cast<unsigned char>(c) >= 0x80) {
+          const size_t n = detail::utf8_sequence(s.data(), s.size(), i);
+          if (n == 0) { out += "\xEF\xBF\xBD"; continue; }
+          out.append(s, i, n);
+          i += n - 1;
+          continue;
+        }
         switch (c) {
           case '"': out += "\\\""; break;
           case '\\': out += "\\\\"; break;

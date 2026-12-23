@@ -1,9 +1,6 @@
 
 #include "topology_fabric/node_id.hpp"
-#include <sstream>
-#include <iomanip>
 #include <stdexcept>
-#include <cstring>
 
 namespace topology_fabric {
 
@@ -26,32 +23,28 @@ inline void mix_in(uint64_t& state, char c) noexcept {
 }  // namespace
 
 std::string TopologyNodeId::to_hex() const {
-  std::ostringstream os;
-  os << std::hex << std::setfill('0') << std::setw(16) << high
-     << std::setw(16) << low;
-  return os.str();
+  // Not through a stream: those group digits when the global locale does.
+  std::string out(32, '0');
+  for (size_t i = 0; i < 16; ++i) {
+    out[i] = "0123456789abcdef"[(high >> (60 - 4 * i)) & 0xF];
+    out[16 + i] = "0123456789abcdef"[(low >> (60 - 4 * i)) & 0xF];
+  }
+  return out;
 }
 
 bool TopologyNodeId::try_from_hex(std::string_view s, TopologyNodeId& out) noexcept {
   if (s.size() != 32) return false;
-  uint64_t h = 0, l = 0;
-  auto parse = [&](std::string_view part) -> uint64_t {
-    uint64_t v = 0;
-    for (char c : part) {
-      uint64_t d;
-      if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
-      else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
-      else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
-      else return UINT64_MAX;
-      v = v * 16 + d;
-    }
-    return v;
-  };
-  h = parse(s.substr(0, 16));
-  l = parse(s.substr(16, 16));
-  if (h == UINT64_MAX && s.substr(0, 16) != "ffffffffffffffff") return false;
-  if (l == UINT64_MAX && s.substr(16, 16) != "ffffffffffffffff") return false;
-  out = TopologyNodeId(h, l);
+  uint64_t half[2] = {0, 0};
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    uint64_t d;
+    if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+    else return false;
+    half[i / 16] = half[i / 16] * 16 + d;
+  }
+  out = TopologyNodeId(half[0], half[1]);
   return true;
 }
 

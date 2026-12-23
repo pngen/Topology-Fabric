@@ -19,5 +19,7 @@ inline void print_path(const TopologySnapshot& s, const TopologyPath& p) {
   std::cout << "class=" << std::string(to_string(p.path_class))
             << " locality=" << std::string(to_string(p.locality))
             << " hops=" << p.hop_count << " cost=" << p.total_cost << "\n";
+  for (const auto& seg : p.segments)
+    std::cout << "  " << s.node(seg.from).name << " -> " << s.node(seg.to).name << "\n";
 }
 }  // namespace ex

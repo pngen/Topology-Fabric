@@ -86,7 +86,7 @@ One translation unit per concern:
 
 Shared helpers are declared in the non-installed header `src/internal.hpp`, which supplies the
 `HardwareClass` mapping, conservative default latency/bandwidth by device class, and the
-per-edge traversal cost function `detail::edge_traversal_cost`.
+per-edge traversal cost function `detail::add_edge_terms`.
 
 ### 3. Providers (`src/providers/`)
 
@@ -101,7 +101,7 @@ returns a graceful "not implemented" partial contribution. The factories are dec
 - `src/cli/main.cpp` — the `topology-fabric` command-line tool.
 - `examples/` — 14 runnable `ex_*` programs.
 - `benchmarks/` — `tf_bench_graph` and `tf_bench_discovery`.
-- `tests/` — `tf_tests` with 78 test cases.
+- `tests/` — `tf_tests` (library and discovery) and `tf_cli_tests` (command line).
 
 ## Discovery pipeline
 

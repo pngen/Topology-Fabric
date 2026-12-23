@@ -57,7 +57,8 @@ MergedGraph (nodes, edges, warnings, conflicts, merged_count). The process is:
 
 1. Group every contributed node by its canonical merge key. The key is
    NativeIdentity::canonical_key() when non-empty; otherwise a fallback
-   "type:<type>:<name>".
+   "type:<type>:<name>". Where only the CUDA ordinal is known, a device and its memory domain get
+   different keys.
 2. Within each group, pre-sort members best-first by confidence rank (ties broken by
    contribution index, then node index).
 3. Resolve the group's type to the best type by a fixed type rank (ACCELERATOR_MEMORY_DOMAIN >
@@ -70,12 +71,16 @@ MergedGraph (nodes, edges, warnings, conflicts, merged_count). The process is:
 8. Keep the best-confidence member's provenance.
 9. Keep the first value per property key, recording a conflict string when a later member
    disagrees, and add tf.merged_providers / tf.merged_members synthetic properties.
-10. Resolve edges: build a global ref -> node-id map (canonical group keys preferred, then refs),
-    resolve each contributed edge's endpoints, and drop any edge with an unresolvable endpoint
-    (recorded as a warning).
-11. Deduplicate edges by canonical TopologyEdge::Key (source/target canonicalized for undirected
-    edges).
-12. Enforce max_nodes / max_edges directly on the merged output.
+10. Resolve edges. A ref belongs to the provider that uses it: an endpoint is first looked up among
+    the provider's own nodes, then as a canonical key, then among the refs of the other providers
+    in registration order. An edge with an unresolvable endpoint is dropped (recorded as a
+    warning).
+11. Combine edges with the same canonical TopologyEdge::Key (source/target canonicalized for
+    undirected edges): the more certain report wins, and the other one fills in the link facts and
+    properties it does not have.
+12. Enforce max_nodes / max_edges directly on the merged output. What was dropped is counted in one
+    warning each.
+13. MergedGraph.machine names the first MACHINE node that was contributed.
 
 ## Never-overwrite authoritative facts
 

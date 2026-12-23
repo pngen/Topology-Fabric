@@ -11,6 +11,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <algorithm>
+#include <cstring>
 #include <vector>
 #include <string>
 #endif
@@ -19,6 +21,21 @@ namespace topology_fabric {
 namespace {
 
 #ifdef _WIN32
+
+// Reads processor records; the list may grow between asking for its size and
+// reading it.
+static bool query(LOGICAL_PROCESSOR_RELATIONSHIP what, std::vector<BYTE>& out) {
+  DWORD bytes = 0;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (::GetLogicalProcessorInformationEx(what, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(out.data()), &bytes)) {
+      out.resize(bytes);
+      return !out.empty();
+    }
+    if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+    out.resize(bytes);
+  }
+  return false;
+}
 
 class CpuNumaProvider : public TopologyProvider {
  public:
@@ -29,18 +46,10 @@ class CpuNumaProvider : public TopologyProvider {
     c.provider = name(); c.version = version();
     mark_available(true);
 
-    char mbuf[256] = {};
-    DWORD sz = 256;
-    std::string machine;
-    if (::GetComputerNameExA(ComputerNameDnsHostname, mbuf, &sz)) machine = mbuf;
-    std::string machineRef = "machine:" + machine;
+    std::string machineRef = "machine:" + winutil::machine_name();
 
     std::vector<BYTE> buffer;
-    DWORD bytes = 0;
-    ::GetLogicalProcessorInformationEx(RelationAll, nullptr, &bytes);
-    if (bytes == 0) { c.warnings.push_back(winutil::last_error("GetLogicalProcessorInformationEx")); c.partial = true; return c; }
-    buffer.resize(bytes);
-    if (!::GetLogicalProcessorInformationEx(RelationAll, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &bytes)) {
+    if (!query(RelationAll, buffer)) {
       c.warnings.push_back(winutil::last_error("GetLogicalProcessorInformationEx")); c.partial = true; return c;
     }
 
@@ -68,7 +77,15 @@ class CpuNumaProvider : public TopologyProvider {
         case RelationNumaNode: {
           auto& n = p->NumaNode;
           std::vector<GROUP_AFFINITY> aff;
-          for (WORD g = 0; g < n.GroupCount && g < 32; ++g) aff.push_back(n.GroupMasks[g]);
+          // Windows 11 stores the number of masks in the two bytes before the
+          // first one.  Earlier versions keep a zero there and have one mask.
+          // Older SDK headers do not name these fields.
+          const auto* masks = reinterpret_cast<const BYTE*>(&n.GroupMask);
+          WORD count = 0;
+          std::memcpy(&count, masks - sizeof(count), sizeof(count));
+          count = (std::min)((std::max)(count, WORD{1}), WORD{32});
+          aff.resize(count);
+          std::memcpy(aff.data(), masks, count * sizeof(GROUP_AFFINITY));
           numa.push_back(std::move(aff));
           numaNumbers.push_back(n.NodeNumber);
           break;
@@ -76,13 +93,23 @@ class CpuNumaProvider : public TopologyProvider {
         default: break;
       }
     };
-    BYTE* ptr = buffer.data();
-    BYTE* end = buffer.data() + bytes;
-    while (ptr < end) {
-      auto p = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(ptr);
-      parse(p);
-      if (p->Size == 0) break;
-      ptr += p->Size;
+    auto parse_all = [&](std::vector<BYTE>& data) {
+      BYTE* ptr = data.data();
+      BYTE* end = data.data() + data.size();
+      while (ptr < end) {
+        auto p = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(ptr);
+        parse(p);
+        if (p->Size == 0) break;
+        ptr += p->Size;
+      }
+    };
+    parse_all(buffer);
+    // The records above name only the primary processor group of a NUMA node.
+    // Where Windows can list all groups of the nodes, that list replaces them.
+    if (std::vector<BYTE> nodes; query(static_cast<LOGICAL_PROCESSOR_RELATIONSHIP>(6 /* RelationNumaNodeEx */), nodes)) {
+      numa.clear();
+      numaNumbers.clear();
+      parse_all(nodes);
     }
 
     auto contains = [](const std::vector<GROUP_AFFINITY>& affs, WORD grp, KAFFINITY mask) -> bool {

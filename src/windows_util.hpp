@@ -44,7 +44,19 @@ inline std::string last_error(const char* api) {
                    reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
   std::string msg = buf ? widen_to_utf8(buf) : std::string("<no message>");
   if (buf) ::LocalFree(buf);
+  while (!msg.empty() && (msg.back() == '\r' || msg.back() == '\n' || msg.back() == ' ')) msg.pop_back();
   return std::string(api) + " failed (error " + std::to_string(code) + "): " + msg;
+}
+
+// The name of this machine. Every provider attaches its nodes to the machine
+// by this name, so there is only one way to get it.
+inline std::string machine_name() {
+  wchar_t name[256] = {0};
+  DWORD size = 256;
+  if (::GetComputerNameExW(ComputerNameDnsHostname, name, &size) && size > 0) return widen_to_utf8(name);
+  size = 256;
+  if (::GetComputerNameW(name, &size)) return widen_to_utf8(name);
+  return {};
 }
 
 }  // namespace winutil

@@ -1,7 +1,10 @@
 #include "topology_fabric/serialization.hpp"
 #include "topology_fabric/result.hpp"
 #include "topology_fabric/node_id.hpp"
-#include <stdexcept>
+#include "internal.hpp"
+#include <algorithm>
+#include <limits>
+#include <utility>
 
 namespace topology_fabric {
 
@@ -35,10 +38,14 @@ PropertyValue property_from_json(const json::Value& v) {
     case json::Value::Kind::Double: return PropertyValue(v.as_double());
     case json::Value::Kind::String: return PropertyValue(v.as_string());
     case json::Value::Kind::Array: {
-      auto& a = v.as_array();
-      if (!a.empty() && a.front().is_string()) {
+      // An array is all strings or all integers. Anything else has no
+      // counterpart among the property values and becomes null.
+      const auto& a = v.as_array();
+      if (!a.empty() && std::all_of(a.begin(), a.end(), [](const json::Value& e) { return e.is_string(); })) {
         std::vector<std::string> sv; for (auto& e : a) sv.push_back(e.as_string()); return PropertyValue::make_string_array(std::move(sv));
       }
+      if (!std::all_of(a.begin(), a.end(), [](const json::Value& e) {
+            return e.is_int() || (e.is_uint() && std::in_range<int64_t>(e.as_uint())); })) break;
       std::vector<int64_t> iv; for (auto& e : a) iv.push_back(e.integer()); return PropertyValue::make_int_array(std::move(iv));
     }
     case json::Value::Kind::Object: break;
@@ -77,25 +84,46 @@ json::Value native_to_json(const NativeIdentity& n) {
   return o;
 }
 
-// Identity numbers come from a possibly untrusted document. A value that is
-// not an integer of the field's range is malformed; wrapping it would turn it
-// into the identity of some other device.
-static uint64_t identity_number(const json::Value& v, uint64_t max, const char* k) {
-  if (v.is_uint() && v.as_uint() <= max) return v.as_uint();
-  if (v.is_int() && v.as_int() >= 0 && static_cast<uint64_t>(v.as_int()) <= max)
-    return static_cast<uint64_t>(v.as_int());
-  throw TopologyError(ErrorCode::MALFORMED_DATA,
-                      std::string("native identity field '") + k + "' is out of range");
+// Numbers come from a possibly untrusted document. A value that is not an
+// integer of the field's range is malformed; wrapping it would turn it into
+// some other value, such as the identity of another device.
+template <typename T>
+static T integer_field(const json::Value& v, const char* k) {
+  if (v.is_uint() && std::in_range<T>(v.as_uint())) return static_cast<T>(v.as_uint());
+  if (v.is_int() && std::in_range<T>(v.as_int())) return static_cast<T>(v.as_int());
+  throw TopologyError(ErrorCode::MALFORMED_DATA, std::string("field '") + k + "' is not an integer of its range");
+}
+// The same for a field that may be missing or null.
+template <typename T, typename Field>
+static void read_integer(const json::Value& o, const char* k, Field& out) {
+  if (auto* p = o.find(k); p && !p->is_null()) out = integer_field<T>(*p, k);
 }
 static std::optional<uint16_t> opt_u16(const json::Value& o, const char* k) {
-  auto* p = o.find(k);
-  if (!p || p->is_null()) return std::nullopt;
-  return static_cast<uint16_t>(identity_number(*p, 0xFFFFu, k));
+  std::optional<uint16_t> v;
+  read_integer<uint16_t>(o, k, v);
+  return v;
 }
 static std::optional<uint32_t> opt_u32(const json::Value& o, const char* k) {
-  auto* p = o.find(k);
-  if (!p || p->is_null()) return std::nullopt;
-  return static_cast<uint32_t>(identity_number(*p, 0xFFFFFFFFu, k));
+  std::optional<uint32_t> v;
+  read_integer<uint32_t>(o, k, v);
+  return v;
+}
+
+// How many JSON values a snapshot of these bounds may have. A node has about
+// 45 without its properties and an edge about 25. The writer keeps to the same
+// number, so what it writes can be read back.
+static size_t max_values(const Bounds& b) noexcept {
+  constexpr size_t per_item = 64;
+  constexpr size_t least = 4u << 20;
+  constexpr size_t most = (std::numeric_limits<size_t>::max)();
+  if (b.max_nodes > most / per_item / 4 || b.max_edges > most / per_item / 4) return most;
+  return (std::max)(least, per_item * (b.max_nodes + b.max_edges));
+}
+static size_t count_values(const json::Value& v) {
+  size_t n = 1;
+  if (v.is_array()) for (const auto& e : v.as_array()) n += count_values(e);
+  if (v.is_object()) for (const auto& [k, e] : v.as_object()) n += count_values(e);
+  return n;
 }
 
 NativeIdentity native_from_json(const json::Value& o) {
@@ -147,7 +175,7 @@ Provenance provenance_from_json(const json::Value& o) {
   if (auto* v = o.find("provider"); v && v->is_string()) p.provider = v->as_string();
   if (auto* v = o.find("api"); v && v->is_string()) p.api = v->as_string();
   if (auto* v = o.find("detail"); v && v->is_string()) p.detail = v->as_string();
-  if (auto* v = o.find("timestamp_ms"); v && v->is_number()) p.timestamp_ms = v->integer();
+  read_integer<int64_t>(o, "timestamp_ms", p.timestamp_ms);
   if (auto* v = o.find("schema_version"); v && v->is_string()) p.schema_version = v->as_string();
   if (auto* v = o.find("provider_version"); v && v->is_string()) p.provider_version = v->as_string();
   return p;
@@ -194,7 +222,7 @@ json::Value snapshot_to_json(const TopologySnapshot& snap) {
   {
     std::vector<const TopologyEdge*> eptr;
     for (auto& e : snap.edges()) eptr.push_back(&e);
-    std::sort(eptr.begin(), eptr.end(), [](const TopologyEdge* a, const TopologyEdge* b) {
+    std::stable_sort(eptr.begin(), eptr.end(), [](const TopologyEdge* a, const TopologyEdge* b) {
       if (a->source != b->source) return a->source < b->source;
       if (a->target != b->target) return a->target < b->target;
       return static_cast<int>(a->type) < static_cast<int>(b->type);
@@ -208,8 +236,8 @@ json::Value snapshot_to_json(const TopologySnapshot& snap) {
     o.set("direction", json::Value(std::string(to_string(e.direction))));
     o.set("confidence", json::Value(std::string(to_string(e.confidence))));
     o.set("provenance", provenance_to_json(e.provenance));
-    if (e.width) o.set("width", json::Value(static_cast<uint64_t>(*e.width)));
-    if (e.pcie_generation) o.set("pcie_generation", json::Value(static_cast<uint64_t>(*e.pcie_generation)));
+    if (e.width) o.set("width", json::Value(static_cast<int64_t>(*e.width)));
+    if (e.pcie_generation) o.set("pcie_generation", json::Value(static_cast<int64_t>(*e.pcie_generation)));
     if (e.bandwidth_bytes_per_sec) o.set("bandwidth_bps", json::Value(*e.bandwidth_bytes_per_sec));
     if (e.latency_ns) o.set("latency_ns", json::Value(*e.latency_ns));
     o.set("hop_count", json::Value(e.hop_count));
@@ -243,18 +271,26 @@ json::Value snapshot_to_json(const TopologySnapshot& snap) {
 }  // namespace detail
 
 std::string serialize_snapshot_json(const TopologySnapshot& snap, bool pretty) {
-  auto v = detail::snapshot_to_json(snap);
-  return json::dump(v, pretty ? json::WriteMode::Pretty : json::WriteMode::Compact);
+  const auto v = detail::snapshot_to_json(snap);
+  if (detail::count_values(v) > detail::max_values(snap.bounds()))
+    throw TopologyError(ErrorCode::OVERSIZED, "snapshot has more values than its bounds allow");
+  std::string out = json::dump(v, pretty ? json::WriteMode::Pretty : json::WriteMode::Compact);
+  if (out.size() > snap.bounds().max_snapshot_bytes)
+    throw TopologyError(ErrorCode::OVERSIZED, "serialized snapshot exceeds bound");
+  return out;
 }
 
-std::shared_ptr<const TopologySnapshot> deserialize_snapshot_json(const std::string& jsonText,
-                                                                  const Bounds& bounds) {
+namespace {
+
+std::shared_ptr<const TopologySnapshot> read_snapshot(const std::string& jsonText, const Bounds& bounds,
+                                                      bool mark_synthetic) {
   // Size bounds come first: an input that is too large is refused before any
   // of it is parsed, and no string longer than the snapshot bound is built.
   if (jsonText.size() > bounds.max_snapshot_bytes)
     throw TopologyError(ErrorCode::OVERSIZED, "serialized snapshot exceeds bound");
   json::ParseOptions opt;
-  if (bounds.max_string_bytes < opt.max_string_bytes) opt.max_string_bytes = bounds.max_string_bytes;
+  opt.max_string_bytes = bounds.max_string_bytes;
+  opt.max_nodes = detail::max_values(bounds);
   auto r = json::parse(jsonText, opt);
   if (r.error == json::ParseError::SizeExceeded)
     throw TopologyError(ErrorCode::OVERSIZED, "snapshot JSON exceeds a size bound: " + r.message);
@@ -266,18 +302,24 @@ std::shared_ptr<const TopologySnapshot> deserialize_snapshot_json(const std::str
   auto* fmt = root.find("format");
   if (!fmt || !fmt->is_string() || fmt->as_string() != "topology_fabric_snapshot")
     throw TopologyError(ErrorCode::MALFORMED_DATA, "not a topology_fabric_snapshot document");
+  // Other minor versions only add fields. Another major version means
+  // something else by the same fields.
   auto* schema = root.find("schema");
+  if (schema && (!schema->is_string() || schema->as_string().rfind("1.", 0) != 0))
+    throw TopologyError(ErrorCode::UNSUPPORTED, "unsupported snapshot schema version" +
+                        (schema->is_string() ? " '" + schema->as_string().substr(0, 64) + "'" : std::string()));
 
   SnapshotBuilder b(bounds);
   SnapshotMetadata meta;
   if (auto* v = root.find("snapshot_id"); v && v->is_string()) meta.snapshot_id = v->as_string();
-  if (auto* v = root.find("generation"); v && v->is_number()) meta.generation = static_cast<uint64_t>(v->integer());
-  if (auto* v = root.find("created_ms"); v && v->is_number()) meta.created_ms = v->integer();
+  detail::read_integer<uint64_t>(root, "generation", meta.generation);
+  detail::read_integer<int64_t>(root, "created_ms", meta.created_ms);
   if (auto* v = root.find("machine_identity"); v && v->is_string()) meta.machine_identity = v->as_string();
   if (auto* v = root.find("provider_versions"); v && v->is_string()) meta.provider_versions = v->as_string();
   if (auto* v = root.find("partial_discovery"); v && v->is_bool()) meta.partial_discovery = v->as_bool();
   if (auto* v = root.find("synthetic"); v && v->is_bool()) meta.synthetic = v->as_bool();
-  if (schema && schema->is_string()) meta.schema_version = schema->as_string(); else meta.schema_version = kSnapshotSchemaVersion;
+  if (mark_synthetic) meta.synthetic = true;
+  meta.schema_version = schema ? schema->as_string() : kSnapshotSchemaVersion;
   if (auto* v = root.find("warnings"); v && v->is_array())
     for (auto& w : v->as_array()) if (w.is_string()) meta.warnings.push_back(w.as_string());
 
@@ -297,12 +339,15 @@ std::shared_ptr<const TopologySnapshot> deserialize_snapshot_json(const std::str
     if (auto* v = nv.find("name"); v && v->is_string()) n.name = v->as_string();
     if (auto* v = nv.find("display_name"); v && v->is_string()) n.display_name = v->as_string();
     if (auto* v = nv.find("native"); v) n.native = detail::native_from_json(*v);
-    if (auto* v = nv.find("capabilities"); v && v->is_number()) n.capabilities = capability_from_uint(static_cast<uint64_t>(v->integer()));
+    uint64_t capabilities = 0;
+    detail::read_integer<uint64_t>(nv, "capabilities", capabilities);
+    n.capabilities = capability_from_uint(capabilities);
     if (auto* v = nv.find("confidence"); v && v->is_string()) n.confidence = confidence_from_string(v->as_string());
     if (auto* v = nv.find("provenance"); v) n.provenance = detail::provenance_from_json(*v);
     if (auto* v = nv.find("synthetic"); v && v->is_bool()) n.synthetic = v->as_bool();
     if (auto* v = nv.find("properties"); v && v->is_object())
       for (auto& [k, pv] : v->as_object()) n.properties.emplace(k, detail::property_from_json(pv));
+    if (!detail::properties_fit(n.properties, bounds)) throw TopologyError(ErrorCode::OVERSIZED, "node property exceeds a bound");
     b.add_node(std::move(n));
   }
 
@@ -323,34 +368,35 @@ std::shared_ptr<const TopologySnapshot> deserialize_snapshot_json(const std::str
     if (auto* v = ev.find("direction"); v && v->is_string()) e.direction = edge_direction_from_string(v->as_string());
     if (auto* v = ev.find("confidence"); v && v->is_string()) e.confidence = confidence_from_string(v->as_string());
     if (auto* v = ev.find("provenance"); v) e.provenance = detail::provenance_from_json(*v);
-    if (auto* v = ev.find("width"); v && v->is_number()) e.width = static_cast<int>(v->integer());
-    if (auto* v = ev.find("pcie_generation"); v && v->is_number()) e.pcie_generation = static_cast<int>(v->integer());
+    detail::read_integer<int>(ev, "width", e.width);
+    detail::read_integer<int>(ev, "pcie_generation", e.pcie_generation);
     if (auto* v = ev.find("bandwidth_bps"); v && v->is_number()) e.bandwidth_bytes_per_sec = v->number();
     if (auto* v = ev.find("latency_ns"); v && v->is_number()) e.latency_ns = v->number();
-    if (auto* v = ev.find("hop_count"); v && v->is_number()) e.hop_count = static_cast<int>(v->integer());
+    detail::read_integer<int>(ev, "hop_count", e.hop_count);
     if (auto* v = ev.find("locality_score"); v && v->is_number()) e.locality_score = v->number();
     if (auto* v = ev.find("accessible"); v && v->is_bool()) e.accessible = v->as_bool();
-    if (auto* v = ev.find("peer_capability"); v && v->is_number()) e.peer_capability = static_cast<uint64_t>(v->integer());
-    if (auto* v = ev.find("policy_version"); v && v->is_number()) e.policy_version = static_cast<uint32_t>(v->integer());
+    detail::read_integer<uint64_t>(ev, "peer_capability", e.peer_capability);
+    detail::read_integer<uint32_t>(ev, "policy_version", e.policy_version);
     if (auto* v = ev.find("properties"); v && v->is_object())
       for (auto& [k, pv] : v->as_object()) e.properties.emplace(k, detail::property_from_json(pv));
+    if (!detail::properties_fit(e.properties, bounds)) throw TopologyError(ErrorCode::OVERSIZED, "edge property exceeds a bound");
     b.add_edge(std::move(e));
   }
 
   b.set_metadata(std::move(meta));
-  try { return b.take(); }
-  catch (const TopologyError&) { throw; }
+  return b.take();
+}
+
+}  // namespace
+
+std::shared_ptr<const TopologySnapshot> deserialize_snapshot_json(const std::string& jsonText,
+                                                                  const Bounds& bounds) {
+  return read_snapshot(jsonText, bounds, false);
 }
 
 std::shared_ptr<const TopologySnapshot> import_synthetic_json(const std::string& jsonText,
                                                               const Bounds& bounds) {
-  auto snap = deserialize_snapshot_json(jsonText, bounds);
-  // Verified synthetic marker is set in the document; if not, mark the copy synthetic.
-  if (!snap->metadata().synthetic) {
-    // Rebuild with synthetic flag. Simpler: clone metadata through a rebuild not required;
-    // the serialized synthetic flag should be true for imports; otherwise honor document.
-  }
-  return snap;
+  return read_snapshot(jsonText, bounds, true);
 }
 
 }  // namespace topology_fabric

@@ -6,11 +6,12 @@ implemented in src/providers/cuda.cpp.
 ## Loading the driver API
 
 The CUDA provider does **not** link against the CUDA toolkit. Instead it dynamically loads
-nvcuda.dll at discovery time and resolves only the functions it needs:
+nvcuda.dll from the Windows system directory at discovery time and resolves only the functions it
+needs:
 
 - cuInit, cuDeviceGetCount, cuDeviceGet, cuDeviceGetName
-- cuDeviceGetAttribute, cuDeviceTotalMem, cuDeviceComputeCapability
-- cuDeviceCanAccessPeer, cuDeviceGetUuid, cuDeviceGetPCIBusId
+- cuDeviceGetAttribute, cuDeviceTotalMem_v2 (cuDeviceTotalMem on drivers without it)
+- cuDeviceCanAccessPeer, cuDeviceGetUuid
 
 If nvcuda.dll is absent or cuInit(0) fails, the provider marks itself unavailable
 (mark_available(false)) and returns a partial, unsuccessful contribution with the warning
@@ -24,25 +25,27 @@ Device attributes are read with cuDeviceGetAttribute using **stable ABI attribut
 - kComputeCapabilityMajor = 75, kComputeCapabilityMinor = 76
 - kUnifiedAddressing = 41, kManagedMemory = 83
 - kAsyncEngineCount = 40, kConcurrentKernels = 31
-- kCanMapHostMemory = 19, kPageableMemoryAccess = 88
+- kCanMapHostMemory = 19, kPageableMemoryAccess = 88, kConcurrentManagedAccess = 89
 
 ## Device loop
 
 For each CUDA ordinal (0..count-1) the provider:
 
-1. Gets the device handle (cuDeviceGet) and its name (cuDeviceGetName).
-2. Reads PCI bus/device/domain attributes and cuDeviceGetPCIBusId (a string BDF).
+1. Gets the device handle (cuDeviceGet) and its name (cuDeviceGetName). A device that cannot be
+   opened gets a warning and makes the contribution partial.
+2. Reads the PCI bus, device and domain attributes.
 3. Reads the device UUID via cuDeviceGetUuid and formats it as 32 lowercase hex characters.
-4. Reads compute capability major/minor, total memory, unified addressing, managed memory, async
-   engine count, concurrent kernels, can-map-host-memory, and pageable-memory-access.
+4. Reads compute capability major/minor, total memory, unified addressing, managed memory,
+   concurrent managed access, async engine count, concurrent kernels, can-map-host-memory, and
+   pageable-memory-access. An attribute the driver does not report is left out.
 5. Builds the device ref: "cuda:uuid:<uuid>" when a UUID is present, else "cuda:ord:<ordinal>".
 
-### Memory sanity gate
+### Total memory
 
-The driver occasionally reports an implausible total-memory value (e.g. 0xFFFFFFFF) under WDDM.
-To stay honest, the provider only records cuda.total_memory when the value is plausible
-(> 1 GiB and < 1 TiB and != 0xFFFFFFFF). Otherwise it records cuda.total_memory_reported plus
-cuda.total_memory_unreliable = true.
+cuDeviceTotalMem_v2 reports 64 bits, and its value is recorded as cuda.total_memory. The older
+cuDeviceTotalMem reports 32 bits, which 4 GiB and more do not fit into. When a driver only has
+that one, or the call fails, the provider records cuda.total_memory_reported plus
+cuda.total_memory_unreliable = true instead.
 
 ## Accelerator node
 
@@ -52,12 +55,14 @@ DEVICE_ADDRESSABLE | DMA_CAPABLE. Additional bits are added from observed attrib
 
 - unified addressing -> CPU_ADDRESSABLE
 - can-map-host-memory -> STAGED_TRANSFER | DIRECT_TRANSFER
-- managed memory -> SHARED_MEMORY | COHERENT
+- managed memory -> SHARED_MEMORY
+- concurrent managed access -> COHERENT (without it, the driver moves pages between the processor and
+  the device; this is the case on Windows)
 - any peer access (see below) -> PEER_ACCESS
 
 Properties recorded: cuda.ordinal, cuda.compute_capability_major/minor, cuda.total_memory (or the
-reported/unreliable pair), cuda.unified_addressing, cuda.managed_memory, cuda.async_engine_count,
-cuda.concurrent_kernels, cuda.can_map_host_memory, cuda.pageable_memory_access, and cuda.uuid.
+reported/unreliable pair), cuda.unified_addressing, cuda.managed_memory,
+cuda.concurrent_managed_access, cuda.async_engine_count, cuda.concurrent_kernels, cuda.can_map_host_memory, cuda.pageable_memory_access, and cuda.uuid.
 
 ## Accelerator memory domain
 

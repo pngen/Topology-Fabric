@@ -7,6 +7,7 @@
 #include <vector>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace topology_fabric {
 
@@ -47,8 +48,18 @@ class PropertyValue {
   bool is_int_array() const noexcept { return std::holds_alternative<std::vector<int64_t>>(data_); }
 
   bool as_bool() const { return std::get<bool>(data_); }
-  int64_t as_int() const { return std::get<int64_t>(data_); }
-  uint64_t as_uint() const { return std::get<uint64_t>(data_); }
+  // An integer is read by its value: JSON has one kind of integer, so a value
+  // stored as int64 can come back from a document as uint64. A value the
+  // requested type cannot hold throws std::bad_variant_access, like any other
+  // wrong type.
+  int64_t as_int() const {
+    if (const auto* u = std::get_if<uint64_t>(&data_); u && std::in_range<int64_t>(*u)) return static_cast<int64_t>(*u);
+    return std::get<int64_t>(data_);
+  }
+  uint64_t as_uint() const {
+    if (const auto* i = std::get_if<int64_t>(&data_); i && *i >= 0) return static_cast<uint64_t>(*i);
+    return std::get<uint64_t>(data_);
+  }
   double as_double() const { return std::get<double>(data_); }
   const std::string& as_string() const { return std::get<std::string>(data_); }
   const std::vector<std::string>& as_string_array() const { return std::get<std::vector<std::string>>(data_); }
@@ -56,10 +67,20 @@ class PropertyValue {
 
   const Storage& storage() const noexcept { return data_; }
 
-  bool operator==(const PropertyValue& o) const { return data_ == o.data_; }
+  // The same integer is equal whether it is stored signed or unsigned, and an
+  // array without items is equal whatever its items would be.
+  bool operator==(const PropertyValue& o) const {
+    if (is_int() && o.is_uint()) return std::cmp_equal(std::get<int64_t>(data_), std::get<uint64_t>(o.data_));
+    if (is_uint() && o.is_int()) return std::cmp_equal(std::get<uint64_t>(data_), std::get<int64_t>(o.data_));
+    if (is_empty_array() && o.is_empty_array()) return true;
+    return data_ == o.data_;
+  }
   bool operator!=(const PropertyValue& o) const { return !(*this == o); }
 
  private:
+  bool is_empty_array() const {
+    return (is_string_array() && as_string_array().empty()) || (is_int_array() && as_int_array().empty());
+  }
   Storage data_;
 };
 

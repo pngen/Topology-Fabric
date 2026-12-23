@@ -18,6 +18,7 @@ struct MergedGraph {
   std::vector<std::string> warnings;
   std::vector<std::string> conflicts;
   size_t merged_count = 0;      // number of input nodes collapsed into merged nodes
+  TopologyNodeId machine;       // the first MACHINE contributed: the one the providers run on
 };
 
 // Merge all contributions into a single graph structure. Deterministic for the

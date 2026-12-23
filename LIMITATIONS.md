@@ -3,18 +3,13 @@
 This document is an honest account of what Topology Fabric 1.0.0 does and does not do, so that a
 consumer can judge how much to trust a snapshot. Each item below is a real, observed constraint.
 
-## 1. PCI device-tree BDF is not always exposed on Windows
+## 1. Not every PCI device has an address
 
-The PCI provider reads a device BDF via CM_Get_DevNode_PropertyW for DEVPKEY_Device_LocationInfo
-and the LocationPaths property. On the validated host both properties returned CR_NOT_FOUND, so the
-BDF for the NVIDIA GPU was not surfaced. When the BDF is unavailable, NativeIdentity::pci_bdf_string()
-returns "unknown" instead of fabricating one, and canonical_key() falls through to the next-best
-identity. The practical result is that the CUDA GPU node and its OS PCI node may remain two separate
-nodes rather than being unified by BDF.
-
-This is a **partial-discovery outcome, not a bug**: the runtime honestly reports that the BDF is
-unknown and does not invent one. On a host where Configuration Manager exposes LocationInfo, the two
-nodes would collapse under the shared PCI BDF canonical key.
+The PCI provider reads the address of a device from DEVPKEY_Device_BusNumber and
+DEVPKEY_Device_Address. A device of a virtual bus may report neither, or the address of another
+device. Such a node has no address: NativeIdentity::pci_bdf_string() returns "unknown" instead of
+fabricating one, and canonical_key() falls through to the next-best identity. A GPU without an
+address stays a node of its own beside its PCI device.
 
 ## 2. Single-GPU host — no multi-GPU hardware validation
 
@@ -57,9 +52,9 @@ accessible / not accessible and carry nominal bandwidth/latency at best. The Fac
 
 ## Additional notes
 
-- The CUDA provider reads device memory via the driver API but gates implausible values (for
-  example 0xFFFFFFFF under WDDM) behind cuda.total_memory_reported /
-  cuda.total_memory_unreliable rather than claiming a bad number.
+- The CUDA provider reads device memory with cuDeviceTotalMem_v2. A driver that only has the older
+  32-bit call cannot report 4 GiB and more; its value appears as cuda.total_memory_reported with
+  cuda.total_memory_unreliable = true.
 - The storage provider enumerates logical volumes and does not associate a volume with its physical
   disk or PCI controller (it sets partial=true).
 - The network provider enumerates adapters and does not resolve PCI/NUMA association (it sets

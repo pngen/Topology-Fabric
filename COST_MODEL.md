@@ -26,17 +26,20 @@ TopologyRuntime::default_cost_weights() returns CostWeights{}.
 
 ## Per-edge cost
 
-The core function is detail::edge_traversal_cost(u, v, e, w), in internal.hpp. It accumulates:
+The core function is detail::add_edge_terms(u, v, e, w, breakdown), in internal.hpp. It accumulates:
 
   cost = hop_penalty
        + latency_ns_weight * latency
        + bandwidth_scale * (bandwidth_ref_bps / bandwidth)
        + (v is PCI_BRIDGE ? pci_bridge_penalty : 0)
        + (v is PCI_ROOT   ? root_crossing_penalty : 0)
-       + (u.numa != v.numa ? numa_penalty : 0)
        + (hardware_class(u) != hardware_class(v) ? node_transition_penalty : 0)
        + (e.confidence is LOW or UNKNOWN ? uncertainty_penalty : 0)
        + policy_penalty
+
+A result that is not finite counts as 1e15, and a negative one as 0. The NUMA penalty is a property
+of the two endpoints of a path, not of an edge: numa_penalty is added once when both have a NUMA
+node and the nodes differ.
 
 - latency uses e.latency_ns if set, else detail::default_latency_ns(u, v).
 - bandwidth uses e.bandwidth_bytes_per_sec if set, else detail::default_bandwidth_bps(u, v); if
@@ -79,13 +82,14 @@ default_bandwidth_bps (by target node type):
 cost_breakdown(snap, path, weights) and its alias path_cost(...) accumulate the per-segment terms
 into a CostBreakdown: hop_penalty, numa_penalty, pci_bridge_penalty, root_crossing_penalty,
 latency_term, inverse_bandwidth_term, uncertainty_penalty, policy_penalty,
-node_transition_penalty, total, and policy_version. total is the sum of all terms.
+node_transition_penalty, total, and policy_version. total is the total_cost of the path under the
+same weights: the sum of all terms, with the limits for a single edge applied.
 
 ## Distance and normalized score
 
 distance_between(snap, from, to, weights) reports the cost components plus graph_hops, pci_depth,
 root_crossings, device_class_transitions, numa_distance, measured_latency_ns / measured_bandwidth_bps
-(the path's estimated bottleneck), configured_penalty, uncertainty, and a normalized_score =
+(only when every edge carries the value), configured_penalty, uncertainty, and a normalized_score =
 total / (total + 1.0). This maps the raw cost monotonically into [0,1) with lower = closer. When
 no path exists it returns graph_hops = -1 and normalized_score = 1.0.
 
@@ -95,8 +99,8 @@ no path exists it returns graph_hops = -1 and normalized_score = 1.0.
   minimizes total cost under the given policy.
 - rank_candidates computes a lowest-cost path from a source to every candidate and sorts ascending
   by cost, so the cheapest placements come first.
-- explain decomposes a cost into named factors (hop_count, numa_penalty, pci_bridge_penalty,
-  root_crossing_penalty, latency_term, inverse_bandwidth_term, uncertainty_penalty,
+- explain decomposes a cost into named factors (hop_count, hop_penalty, numa_penalty,
+  pci_bridge_penalty, root_crossing_penalty, node_transition_penalty, latency_term, inverse_bandwidth_term, uncertainty_penalty,
   policy_penalty, total_cost) with a human-readable summary.
 
 ## Honesty about "measured" terms

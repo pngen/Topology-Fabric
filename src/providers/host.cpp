@@ -12,17 +12,13 @@ class HostProvider : public TopologyProvider {
  public:
   std::string name() const override { return "host"; }
   std::string version() const override { return "1.0.0"; }
-  Contribution discover(const DiscoveryContext& ctx) override {
+  Contribution discover(const DiscoveryContext&) override {
     Contribution c;
     c.provider = name();
     c.version = version();
     mark_available(true);
 
-    char mbuf[256] = {};
-    std::string machine;
-    DWORD size = 256;
-    if (::GetComputerNameExA(ComputerNameDnsHostname, mbuf, &size)) machine = mbuf;
-    else if (::GetComputerNameA(mbuf, &size)) machine = mbuf;
+    const std::string machine = winutil::machine_name();
 
     // OS version via RtlGetVersion for accurate builds.
     std::string os = "windows";
@@ -30,7 +26,7 @@ class HostProvider : public TopologyProvider {
       typedef LONG (WINAPI *RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
       HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
       if (ntdll) {
-        auto fn = (RtlGetVersionFn)::GetProcAddress(ntdll, "RtlGetVersion");
+        auto fn = reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(::GetProcAddress(ntdll, "RtlGetVersion")));
         if (fn) {
           RTL_OSVERSIONINFOW v{}; v.dwOSVersionInfoSize = sizeof(v);
           if (fn(&v) == 0) {

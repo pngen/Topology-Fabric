@@ -73,17 +73,16 @@ int main() {
       std::printf("  serialize    %.3f ms   deserialize %.3f ms  (%zu bytes)\n", ms(t0,t1), ms(t1,t2), js.size());
       (void)back;
     }
-    // validation + diff
+    // build + diff
     {
+      // A snapshot is validated once, when it is built.
+      auto t2 = std::chrono::steady_clock::now();
       auto b = make_graph(n);
       auto t0 = std::chrono::steady_clock::now();
       auto d = compare_snapshots(*snap, *b);
       auto t1 = std::chrono::steady_clock::now();
       std::printf("  diff         %.3f ms  (%zu events)\n", ms(t0,t1), d.events.size());
-      auto t2 = std::chrono::steady_clock::now();
-      volatile bool ok = b->validation().ok;
-      auto t3 = std::chrono::steady_clock::now();
-      std::printf("  validate     %.3f ms  (%s)\n", ms(t2,t3), ok?"ok":"fail");
+      std::printf("  build        %.3f ms  (validation %s)\n", ms(t2,t0), b->validation().ok ? "ok" : "fail");
     }
   }
   return 0;

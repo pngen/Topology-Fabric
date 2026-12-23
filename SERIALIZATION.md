@@ -14,13 +14,15 @@ library. See SECURITY.md for the bounds and rejection behavior.
 ## Public functions
 
 - std::string serialize_snapshot_json(const TopologySnapshot& snap, bool pretty = false) —
-  emits JSON.
+  emits JSON. Throws TopologyError(OVERSIZED) when the text would exceed the snapshot's
+  max_snapshot_bytes.
 - std::shared_ptr<const TopologySnapshot> deserialize_snapshot_json(const std::string& json,
   const Bounds& bounds = {}) — parses and rebuilds. Throws TopologyError(MALFORMED_DATA) on
-  malformed input and TopologyError(OVERSIZED) when the input exceeds max_snapshot_bytes or a
-  node/edge count exceeds the bound.
+  malformed input, TopologyError(OVERSIZED) when the input exceeds max_snapshot_bytes or a
+  node/edge count, a string or an array exceeds its bound, and TopologyError(UNSUPPORTED) when the
+  major version of "schema" is not 1.
 - std::shared_ptr<const TopologySnapshot> import_synthetic_json(const std::string& json,
-  const Bounds& bounds = {}) — deserializes and keeps the document's synthetic flag.
+  const Bounds& bounds = {}) — deserializes and marks the snapshot as synthetic.
 
 TopologyRuntime::serialize(snap, pretty), deserialize(json), import_synthetic(json) wrap these and
 record import telemetry (record_imported_snapshot(ok) on success, malformed_imports_rejected on
@@ -78,8 +80,14 @@ peer_capability, policy_version, and properties.
 property_to_json maps the variant: nullptr -> null, bool -> bool, int64_t -> int (Int),
 uint64_t -> uint (Uint), double -> Double, string -> String, vector<string> -> array of strings,
 vector<int64_t> -> array of integers. property_from_json reverses it, decoding an array as a
-string array when its first element is a string, else as an int array; a JSON array of mixed or
-object elements falls back to PropertyValue(nullptr).
+string array when all of its elements are strings, and as an int array when all are integers that fit
+int64_t; an array of mixed or other elements falls back to PropertyValue(nullptr).
+
+Integers have no sign in JSON, so an int64_t that is not negative comes back as uint64_t. The two
+compare equal, and as_int / as_uint read either.
+
+The integer fields of a document are read strictly: a value with a fraction, a negative one where
+none is allowed, or one outside the range of its field is MALFORMED_DATA.
 
 ## Round-trip fidelities
 
@@ -95,8 +103,10 @@ object elements falls back to PropertyValue(nullptr).
 ## Bounded JSON parser
 
 json.hpp implements a bounded parser with ParseOptions: max_depth = 128, max_nodes = 4<<20
-(4,194,304 total values), max_string_bytes = 1<<24 (16 MiB per string), and
-allow_nan_inf = false. ParseError enumerates UnexpectedChar, UnexpectedEnd, TrailGarbage,
+(4,194,304 total values; for a snapshot 64 per node and edge its Bounds allow, if that is more), max_string_bytes = 1<<24 (16 MiB per string), and
+allow_nan_inf = false. Numbers follow the JSON grammar, \u surrogate pairs are decoded and unpaired
+ones refused, and neither reading nor writing depends on the locale. Text that is not valid UTF-8 is
+written with U+FFFD in its place. ParseError enumerates UnexpectedChar, UnexpectedEnd, TrailGarbage,
 DepthExceeded, SizeExceeded, InvalidNumber, InvalidEscape, InvalidUtf8. Any of these yields a
 non-ok ParseResult and, at the snapshot layer, a TopologyError(MALFORMED_DATA). Empty or
 wrong-format documents are rejected (format not "topology_fabric_snapshot", missing nodes/edges

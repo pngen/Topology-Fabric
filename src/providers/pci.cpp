@@ -16,8 +16,9 @@
 #include <devpkey.h>
 #include <vector>
 #include <string>
+#include <map>
+#include <tuple>
 #include <unordered_map>
-#include <cctype>
 #endif
 
 namespace topology_fabric {
@@ -41,38 +42,26 @@ static bool parse_hex16(const std::string& s, uint16_t& out) {
   return true;
 }
 
-static bool parse_location(const std::string& s, uint16_t& bus, uint16_t& dev, uint16_t& func) {
-  bus = 0; dev = 0; func = 0;
-  auto get_int = [&](const char* key, uint16_t& out) -> bool {
-    std::string hay = s;
-    std::string k(key);
-    auto pos = k == "bus" ? hay.rfind(k) : hay.find(k);
-    if (pos == std::string::npos) return false;
-    size_t i = pos + k.size();
-    while (i < hay.size() && (hay[i] == ' ' || hay[i] == '\t' || hay[i] == ':')) ++i;
-    std::string digits;
-    while (i < hay.size() && std::isdigit(static_cast<unsigned char>(hay[i]))) digits.push_back(hay[i++]);
-    if (digits.empty()) return false;
-    long v = std::strtol(digits.c_str(), nullptr, 10);
-    if (v < 0 || v > 0xFFFF) return false;
-    out = static_cast<uint16_t>(v);
-    return true;
-  };
-  bool b = get_int("bus", bus);
-  bool d = get_int("device", dev);
-  bool f = get_int("function", func);
-  return b && d && f;
+static std::optional<uint32_t> get_number(DEVINST dev, const DEVPROPKEY& key) {
+  DEVPROPTYPE type = 0;
+  UINT32 value = 0;
+  ULONG size = sizeof(value);
+  if (CM_Get_DevNode_PropertyW(dev, &key, &type, reinterpret_cast<PBYTE>(&value), &size, 0) != CR_SUCCESS ||
+      type != DEVPROP_TYPE_UINT32) return std::nullopt;
+  return value;
 }
 
-static std::optional<std::string> get_location(DEVINST dev) {
-  DEVPROPTYPE type = 0;
-  ULONG size = 0;
-  CONFIGRET cr = CM_Get_DevNode_PropertyW(dev, &DEVPKEY_Device_LocationInfo, &type, nullptr, &size, 0);
-  if (cr != CR_SUCCESS || size == 0) return std::nullopt;
-  std::vector<wchar_t> buf(size / sizeof(wchar_t) + 1, L'\0');
-  cr = CM_Get_DevNode_PropertyW(dev, &DEVPKEY_Device_LocationInfo, &type, reinterpret_cast<PBYTE>(buf.data()), &size, 0);
-  if (cr != CR_SUCCESS) return std::nullopt;
-  return winutil::widen_to_utf8(buf.data());
+// Domain, bus, device and function. The bus driver reports them as numbers:
+// the bus number has the segment (the PCI domain) above its low eight bits,
+// and the address has the device in its high and the function in its low half.
+// The location text says the same in the language of the system.
+using PciAddress = std::tuple<uint16_t, uint16_t, uint16_t, uint16_t>;
+static std::optional<PciAddress> get_address(DEVINST dev) {
+  const auto bus = get_number(dev, DEVPKEY_Device_BusNumber);
+  const auto addr = get_number(dev, DEVPKEY_Device_Address);
+  if (!bus || !addr || (*bus >> 8) > 0xFFFFu || (*addr >> 16) > 0x1Fu || (*addr & 0xFFFFu) > 7u) return std::nullopt;
+  return PciAddress{static_cast<uint16_t>(*bus >> 8), static_cast<uint16_t>(*bus & 0xFFu),
+                    static_cast<uint16_t>(*addr >> 16), static_cast<uint16_t>(*addr & 0xFFFFu)};
 }
 
 class PciProvider : public TopologyProvider {
@@ -84,18 +73,29 @@ class PciProvider : public TopologyProvider {
     c.provider = name(); c.version = version();
     mark_available(true);
 
-    ULONG listSize = 0;
-    CONFIGRET cr = CM_Get_Device_ID_List_SizeW(&listSize, nullptr, CM_GETIDLIST_FILTER_PRESENT);
-    if (cr != CR_SUCCESS || listSize == 0) { c.warnings.push_back(winutil::last_error("CM_Get_Device_ID_List_SizeW")); c.partial = true; return c; }
-    std::vector<wchar_t> ids(listSize + 2, L'\0');
-    cr = CM_Get_Device_ID_ListW(nullptr, ids.data(), static_cast<ULONG>(ids.size()), CM_GETIDLIST_FILTER_PRESENT);
-    if (cr != CR_SUCCESS) { c.warnings.push_back(winutil::last_error("CM_Get_Device_ID_ListW")); c.partial = true; return c; }
+    // The list may grow between asking for its size and reading it.
+    std::vector<wchar_t> ids;
+    CONFIGRET cr = CR_BUFFER_SMALL;
+    for (int attempt = 0; attempt < 8 && cr == CR_BUFFER_SMALL; ++attempt) {
+      ULONG listSize = 0;
+      cr = CM_Get_Device_ID_List_SizeW(&listSize, nullptr, CM_GETIDLIST_FILTER_PRESENT);
+      if (cr != CR_SUCCESS) break;
+      ids.assign(static_cast<size_t>(listSize) + 256, L'\0');
+      cr = CM_Get_Device_ID_ListW(nullptr, ids.data(), static_cast<ULONG>(ids.size()), CM_GETIDLIST_FILTER_PRESENT);
+    }
+    if (cr != CR_SUCCESS) {
+      c.warnings.push_back("listing the present devices failed (CONFIGRET " + std::to_string(cr) + ")");
+      c.partial = true; return c;
+    }
 
-    std::unordered_map<std::string, DEVINST> devinsts;
-    std::unordered_map<std::string, std::string> parentOf;
+    // Parents are matched by their handle: Windows does not always write the id
+    // of a device in the same letter case.
+    std::unordered_map<DEVINST, std::string> idOf;
+    std::unordered_map<std::string, DEVINST> parentOf;
     std::vector<std::string> pciIds;
-    std::unordered_map<std::string, uint16_t> vendor, device, sub;
-    std::unordered_map<std::string, uint16_t> pbus, pdev, pfunc;
+    std::unordered_map<std::string, uint16_t> vendor, device, sub, subVendor;
+    std::unordered_map<std::string, PciAddress> addressOf;
+    std::map<PciAddress, int> devicesAt;
 
     for (const wchar_t* p = ids.data(); *p; ) {
       std::string id = winutil::widen_to_utf8(p);
@@ -107,29 +107,21 @@ class PciProvider : public TopologyProvider {
       DEVINST dev = 0;
       std::wstring wid = winutil::utf8_to_widen(id);
       if (CM_Locate_DevNodeW(&dev, wid.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) continue;
-      devinsts[id] = dev;
+      idOf[dev] = id;
       pciIds.push_back(id);
 
       std::size_t pos = std::string::npos;
       if ((pos = id.find("VEN_")) != std::string::npos) { uint16_t v = 0; if (pos + 8 <= id.size() && parse_hex16(id.substr(pos + 4, 4), v)) vendor[id] = v; }
       if ((pos = id.find("DEV_")) != std::string::npos) { uint16_t v = 0; if (pos + 8 <= id.size() && parse_hex16(id.substr(pos + 4, 4), v)) device[id] = v; }
-      if ((pos = id.find("SUBSYS_")) != std::string::npos) { uint16_t v = 0; if (pos + 11 <= id.size() && parse_hex16(id.substr(pos + 7, 4), v)) sub[id] = v; }
+      if ((pos = id.find("SUBSYS_")) != std::string::npos) { uint16_t v = 0; if (pos + 11 <= id.size() && parse_hex16(id.substr(pos + 7, 4), v)) sub[id] = v;
+        if (pos + 15 <= id.size() && parse_hex16(id.substr(pos + 11, 4), v)) subVendor[id] = v; }
 
       DEVINST parent = 0;
-      if (CM_Get_Parent(&parent, dev, 0) == CR_SUCCESS && parent) {
-        wchar_t pbuf[600] = {0};
-        if (CM_Get_Device_IDW(parent, pbuf, 600, 0) == CR_SUCCESS) {
-          std::string pid = winutil::widen_to_utf8(pbuf);
-          parentOf[id] = pid;
-        }
-      }
-      auto loc = get_location(dev);
-            if (loc) { uint16_t b, dd, ff; if (parse_location(*loc, b, dd, ff)) { pbus[id] = b; pdev[id] = dd; pfunc[id] = ff; } }
+      if (CM_Get_Parent(&parent, dev, 0) == CR_SUCCESS && parent) parentOf[id] = parent;
+      if (auto at = get_address(dev)) { addressOf.emplace(id, *at); ++devicesAt[*at]; }
     }
 
-    std::string machineName;
-    { char mb[256] = {}; DWORD sz = 256; if (::GetComputerNameExA(ComputerNameDnsHostname, mb, &sz)) machineName = mb; }
-    std::string machineRef = "machine:" + machineName;
+    std::string machineRef = "machine:" + winutil::machine_name();
     auto prov = Provenance::discovered("windows.pci", "CM_Get_Device_ID_List/CM_Get_Parent", Confidence::HIGH, "10.0");
 
     auto add_contains = [&](const std::string& fr, const std::string& tr) {
@@ -137,17 +129,20 @@ class PciProvider : public TopologyProvider {
       e.provenance = prov; e.confidence = Confidence::HIGH; c.edges.push_back(std::move(e));
     };
 
+    // The PCI device above a device, if there is one.
+    auto pciParent = [&](const std::string& id) -> const std::string* {
+      auto up = parentOf.find(id);
+      auto it = up == parentOf.end() ? idOf.end() : idOf.find(up->second);
+      return it == idOf.end() ? nullptr : &it->second;
+    };
     std::unordered_map<std::string, bool> isParent;
-    for (auto& [id, pid] : parentOf) if (devinsts.count(pid)) isParent[pid] = true;
+    for (auto& id : pciIds) if (const auto* up = pciParent(id)) isParent[*up] = true;
 
-    std::unordered_map<std::string, std::string> refOf;
     for (auto& id : pciIds) {
-      bool hasPciParent = parentOf.count(id) && devinsts.count(parentOf[id]);
+      bool hasPciParent = pciParent(id) != nullptr;
       bool isParentNode = isParent[id];
-      std::string ref = "pci:" + id;
-      refOf[id] = ref;
       ContributedNode n;
-      n.ref = ref;
+      n.ref = "pci:" + id;
       // Root = topmost PCI entity (has downstream PCI children, but its parent is not a PCI device).
       // Bridge = PCI entity that is itself under a PCI device and has PCI children.
       // Endpoint = leaf PCI function (no PCI children).
@@ -158,18 +153,19 @@ class PciProvider : public TopologyProvider {
       if (vendor.count(id)) n.native.vendor_id = vendor[id];
       if (device.count(id)) n.native.device_id = device[id];
       if (sub.count(id)) n.native.subsystem_id = sub[id];
-      n.native.pci_domain = 0;
-      if (pbus.count(id)) n.native.pci_bus = pbus[id];
-      if (pdev.count(id)) n.native.pci_device = pdev[id];
-      if (pfunc.count(id)) n.native.pci_function = pfunc[id];
+      if (subVendor.count(id)) n.native.subsystem_vendor_id = subVendor[id];
+      // The address is the identity other providers merge by. Two devices that
+      // claim the same one (behind different virtual buses) both go without.
+      if (auto at = addressOf.find(id); at != addressOf.end() && devicesAt[at->second] == 1) {
+        std::tie(n.native.pci_domain, n.native.pci_bus, n.native.pci_device, n.native.pci_function) = at->second;
+      }
       n.provenance = prov;
       n.capabilities = Capability::PCI_CONNECTED | Capability::DMA_CAPABLE;
       c.nodes.push_back(std::move(n));
     }
     for (auto& id : pciIds) {
-      auto it = parentOf.find(id);
-      if (it != parentOf.end() && devinsts.count(it->second)) add_contains(refOf[it->second], refOf[id]);
-      else add_contains(machineRef, refOf[id]);
+      const auto* up = pciParent(id);
+      add_contains(up ? "pci:" + *up : machineRef, "pci:" + id);
     }
     c.partial = true;
     c.success = true;

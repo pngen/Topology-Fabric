@@ -1,7 +1,7 @@
 
 #include "topology_fabric/snapshot.hpp"
 #include "topology_fabric/result.hpp"
-#include <stdexcept>
+#include "internal.hpp"
 #include <unordered_map>
 #include <algorithm>
 
@@ -47,7 +47,7 @@ ValidationResult SnapshotBuilder::validate(const std::unordered_map<TopologyNode
   for (const auto& [id, n] : nodes) {
     if (n.type == NodeType::UNKNOWN && n.category.empty())
       v.add_warning("node " + id.to_hex() + " has unknown type and no extension category");
-    std::string key = n.native.canonical_key();
+    std::string key = detail::identity_key(n.type, n.native);
     if (!key.empty()) {
       auto it = seen_key.find(key);
       if (it != seen_key.end() && it->second != id) {
@@ -71,7 +71,7 @@ ValidationResult SnapshotBuilder::validate(const std::unordered_map<TopologyNode
   auto has_cycle = [&]() -> bool {
     // Kahn's topological sort over CONTAINS edges.
     std::unordered_map<TopologyNodeId, int> indeg;
-    for (auto& [k, v] : child_of) indeg[k] += 0;
+    for (const auto& entry : child_of) indeg[entry.first] += 0;
     for (auto& [k, kids] : child_of)
       for (auto& kid : kids) indeg[kid] += 1;
     std::vector<TopologyNodeId> stack;
@@ -103,20 +103,19 @@ ValidationResult SnapshotBuilder::validate(const std::unordered_map<TopologyNode
     }
   }
 
-  // 5. Accelerator PCI binding consistency (soft, warning).
-  for (const auto& [id, n] : nodes) {
-    if (n.type == NodeType::ACCELERATOR && n.native.has_pci()) {
-      auto it = seen_key.find(n.native.canonical_key());
-      if (it == seen_key.end())
-        v.add_warning("accelerator " + id.to_hex() + " claims PCI identity but no matching node exists");
-    }
-  }
   return v;
 }
 
 bool SnapshotBuilder::add_node(TopologyNode node) {
   if (taken_) return false;
   if (nodes_.size() >= bounds_.max_nodes) { validation_.add_warning("max_nodes exceeded; node dropped"); return false; }
+  if (node.id.is_null()) { validation_.add_warning("node without an id dropped"); return false; }
+  if (!detail::text_fits({&node.category, &node.name, &node.display_name}, bounds_) ||
+      !detail::native_fits(node.native, bounds_) || !detail::provenance_fits(node.provenance, bounds_) ||
+      !detail::properties_fit(node.properties, bounds_)) {
+    validation_.add_warning("node " + node.id.to_hex() + " exceeds a string or array bound; node dropped");
+    return false;
+  }
   auto [it, inserted] = nodes_.emplace(node.id, std::move(node));
   if (!inserted) {
     validation_.add_warning("duplicate node id " + it->first.to_hex() + "; keeping first");
@@ -128,6 +127,11 @@ bool SnapshotBuilder::add_node(TopologyNode node) {
 bool SnapshotBuilder::add_edge(TopologyEdge edge) {
   if (taken_) return false;
   if (edges_.size() >= bounds_.max_edges) { validation_.add_warning("max_edges exceeded; edge dropped"); return false; }
+  if (!detail::provenance_fits(edge.provenance, bounds_) || !detail::properties_fit(edge.properties, bounds_)) {
+    validation_.add_warning("edge " + edge.source.to_hex() + " -> " + edge.target.to_hex() +
+                            " exceeds a string or array bound; edge dropped");
+    return false;
+  }
   edges_.push_back(std::move(edge));
   return true;
 }
@@ -143,6 +147,12 @@ std::shared_ptr<const TopologySnapshot> SnapshotBuilder::take() {
   // Merge with explicitly set validation results (warnings/errors).
   for (auto& e : validation_.errors) v.add_error(std::move(e));
   for (auto& w : validation_.warnings) v.add_warning(std::move(w));
+
+  // Texts about the snapshot keep to its bound like the texts in it.
+  for (auto* s : {&metadata_.snapshot_id, &metadata_.machine_identity, &metadata_.schema_version,
+                  &metadata_.provider_versions}) detail::clip(*s, bounds_.max_string_bytes);
+  for (auto* list : {&metadata_.warnings, &v.errors, &v.warnings})
+    for (auto& s : *list) detail::clip(s, bounds_.max_string_bytes);
 
   auto snap = std::make_shared<TopologySnapshot>();
   snap->nodes_ = std::move(nodes_);

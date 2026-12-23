@@ -1,5 +1,6 @@
 
 #include "topology_fabric/registry.hpp"
+#include <algorithm>
 
 namespace topology_fabric {
 

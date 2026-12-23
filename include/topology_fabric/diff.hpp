@@ -13,7 +13,7 @@ struct DiffEvent {
   DiffEventKind kind = DiffEventKind::PROPERTY_CHANGED;
   TopologyNodeId node;       // primary node (null when structural on edge only)
   TopologyNodeId node2;      // secondary node (edge target)
-  std::string key;           // property/attribute name
+  std::string key;           // property name, or node.type, node.name, edge.link
   std::string before;        // human-readable before
   std::string after;         // human-readable after
   bool on_edge = false;      // event refers to an edge property

@@ -28,7 +28,7 @@ struct SnapshotMetadata {
   uint64_t generation = 0;
   int64_t created_ms = 0;
   std::string machine_identity;
-  std::string schema_version = "1.0";
+  std::string schema_version = "1.0.0";
   std::string provider_versions;
   bool partial_discovery = false;
   bool synthetic = false;
@@ -46,8 +46,8 @@ struct Bounds {
   size_t max_nodes = 1'000'000;
   size_t max_edges = 4'000'000;
   size_t max_string_bytes = 1u << 22;   // 4 MiB per string
-  size_t max_snapshot_bytes = 512u << 20;  // 512 MiB serialized
-  size_t max_path_length = 16'384;
+  size_t max_snapshot_bytes = 512u << 20;  // 512 MiB serialized, when written and when read
+  size_t max_path_length = 16'384;      // edges of a path; a longer one is not reported
 };
 
 // Immutable topology snapshot. All reads are thread-safe on a const snapshot.

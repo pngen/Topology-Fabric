@@ -74,12 +74,13 @@ Path queries come in two flavors, both in query.hpp:
 - shortest_path(...) is breadth-first search, fewest edges. Used for structural connectivity.
 - lowest_cost_path(snap, from, to, weights) is Dijkstra over a policy CostWeights.
 
-The per-edge cost is a single function, detail::edge_traversal_cost(u, v, e, w), which sums:
+The per-edge cost is a single function, detail::add_edge_terms(u, v, e, w, breakdown), which sums:
 hop penalty, a latency term (latency_ns_weight x latency), an inverse-bandwidth term
 (bandwidth_scale x bandwidth_ref_bps / bandwidth), a PCI-bridge penalty (when the target is a
-PCI_BRIDGE), a root-crossing penalty (when the target is a PCI_ROOT), a NUMA penalty (when the
-endpoints differ in NUMA), a device-class transition penalty (when the hardware classes differ),
-an uncertainty penalty (when the edge confidence is low/unknown), and a policy penalty.
+PCI_BRIDGE), a root-crossing penalty (when the target is a PCI_ROOT), a device-class transition
+penalty (when the hardware classes differ), an uncertainty penalty (when the edge confidence is
+low/unknown), and a policy penalty. A NUMA penalty is added once per path when its two ends are on
+different NUMA nodes.
 
 A key design choice is that defaults are conservative and clearly separated from measured facts.
 internal.hpp provides class-based default latency/bandwidth that are used only when the edge has
@@ -110,7 +111,7 @@ malformed input must fail loudly with TopologyError (MALFORMED_DATA / OVERSIZED)
 
 Providers report a partial flag and a list of warnings. The runtime aggregates these into
 SnapshotMetadata.partial_discovery and SnapshotMetadata.warnings. A provider may succeed (it found
-what it could) while still being partial (e.g. pci cannot always read the BDF on Windows, storage
+what it could) while still being partial (e.g. pci does not read link width and speed, storage
 does not associate disk with PCI, network does not resolve NUMA). The goal is that a consumer can
 always tell how much of the fabric the snapshot truly reflects.
 

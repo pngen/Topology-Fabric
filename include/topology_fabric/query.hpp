@@ -31,8 +31,8 @@ struct TopologyPath {
   double total_cost = 0.0;
   double estimated_bandwidth_bps = 0.0;   // bottleneck (min) along path
   double estimated_latency_ns = 0.0;      // sum along path
-  Confidence confidence = Confidence::UNKNOWN;
-  ProvenanceKind provenance = ProvenanceKind::UNKNOWN;
+  Confidence confidence = Confidence::UNKNOWN;          // of the least certain edge
+  ProvenanceKind provenance = ProvenanceKind::UNKNOWN;  // of the edges; INFERRED when they differ
   uint32_t cost_policy_version = 0;
   std::vector<std::string> reasons;
 };
@@ -44,6 +44,8 @@ struct DistanceBreakdown {
   int root_crossings = 0;
   int device_class_transitions = 0;
   std::optional<double> numa_distance;
+  // Set only when every edge of the path carries the value. The estimates of a
+  // path, which use class defaults where a value is missing, are in TopologyPath.
   std::optional<double> measured_latency_ns;
   std::optional<double> measured_bandwidth_bps;
   double configured_penalty = 0.0;
@@ -115,6 +117,7 @@ struct Explanation {
   CostBreakdown cost;
   std::vector<ExplanationFactor> factors;
   std::string summary;
+  bool found = false;   // false: no path, and the summary says why
 };
 
 // ---- Query functions (operate on an immutable snapshot) --------------

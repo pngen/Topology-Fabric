@@ -12,8 +12,9 @@ ParseOptions enforces three caps during parsing:
 
 - max_depth = 128 — the parser rejects nesting deeper than 128 with ParseError::DepthExceeded,
   preventing stack overflows on deeply nested documents.
-- max_nodes = 4 << 20 (4,194,304) — the parser counts every value it creates and rejects beyond
-  the cap with ParseError::SizeExceeded, bounding allocation.
+- max_nodes = 4 << 20 (4,194,304), or for a snapshot 64 per node and edge its Bounds allow, if that is
+  more — the parser counts every value it creates and rejects beyond the cap with
+  ParseError::SizeExceeded, bounding allocation.
 - max_string_bytes = 1 << 24 (16 MiB) — a single string is bounded; exceeding it fails.
 - allow_nan_inf = false by default, so NaN/Inf literals are rejected rather than accepted.
 
@@ -47,10 +48,14 @@ deserialize_snapshot_json and import_synthetic_json reject input with TopologyEr
 - MALFORMED_DATA when the JSON parse fails, when the root is not an object, when format is not
   exactly "topology_fabric_snapshot", when nodes/edges is not an array, when a node entry is not
   an object, when id is missing/invalid hex, when an edge endpoint is missing/invalid hex, etc.
-- OVERSIZED when jsonText.size() > max_snapshot_bytes, or when node count > max_nodes or edge
-  count > max_edges.
+- OVERSIZED when jsonText.size() > max_snapshot_bytes, when node count > max_nodes or edge
+  count > max_edges, or when a string or an array is over its bound.
+- UNSUPPORTED when the major version of "schema" is not 1.
 
-TopologyError carries an ErrorCode so callers can distinguish MALFORMED_DATA from OVERSIZED.
+TopologyError carries an ErrorCode so callers can distinguish the three.
+
+serialize_snapshot_json keeps the same limits, so what it writes can be read back with the same
+Bounds.
 
 ## No unbounded allocation
 
@@ -67,7 +72,8 @@ TopologyError carries an ErrorCode so callers can distinguish MALFORMED_DATA fro
 - node(id) throws TopologyError(NOT_FOUND) for an unknown id; find_node(id) returns nullptr. A
   forged TopologyNodeId (e.g. one never derived from a real identity) is simply not present.
 - shortest_path / lowest_cost_path / rank_candidates check that both endpoints exist and return
-  found=false with a reason rather than crashing on a stale/forged id.
+  found=false with a reason rather than crashing on a stale/forged id. A path longer than
+  max_path_length is not returned.
 - SnapshotBuilder rejects duplicate node ids (keeps the first) and records a warning, so a crafty
   duplicate cannot create two nodes with the same key.
 - Validation rejects duplicate native identity (canonical_key) and dangling edges, so a crafted

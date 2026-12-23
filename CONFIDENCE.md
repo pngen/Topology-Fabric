@@ -45,7 +45,7 @@ members, and selects the highest-confidence member's provenance. This means:
 
 - Node level: TopologyNode.confidence and TopologyNode.provenance.confidence both carry it.
 - Edge level: TopologyEdge.confidence and TopologyEdge.provenance.confidence.
-- Path level: TopologyPath.confidence defaults to MEDIUM but is refined by cost_breakdown.
+- Path level: TopologyPath.confidence is that of the least certain edge of the path.
 - Cost model: edges whose confidence is LOW or UNKNOWN add an uncertainty_penalty
   (see COST_MODEL.md); a path with low-confidence edges is flagged "uncertain_path" in ranking
   reasons.

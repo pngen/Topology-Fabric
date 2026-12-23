@@ -1,183 +1,141 @@
-
 #include "topology_fabric/query.hpp"
+#include "topology_fabric/confidence.hpp"
 #include "internal.hpp"
+#include <algorithm>
+#include <functional>
+#include <limits>
 #include <queue>
 #include <unordered_map>
-#include <unordered_set>
-#include <limits>
-#include <cmath>
+#include <utility>
+#include <vector>
 
 namespace topology_fabric {
 namespace {
 
-bool traverse_edge(const TopologySnapshot& snap, const EdgeRef& ref, bool in_collocation) {
-  const auto& e = snap.edge(ref.edge_index);
+bool traverse_edge(const TopologyEdge& e, bool in_collocation) {
   // An edge recorded as not accessible is a known relationship, not a route.
-  if (!e.accessible) return false;
-  if (detail::collocation_edge(e.type)) return in_collocation;
-  return true;
+  return e.accessible && (in_collocation || !detail::collocation_edge(e.type));
 }
 
-void fill_path(const TopologySnapshot& snap, TopologyPath& p, const CostWeights& w) {
-  // Bottleneck bandwidth / summed latency.
-  double bw = std::numeric_limits<double>::max();
-  double lat = 0.0;
-  bool any_bw = false;
-  for (const auto& seg : p.segments) {
-    const TopologyNode& un = snap.node(seg.from);
-    const TopologyNode& vn = snap.node(seg.to);
-    const TopologyEdge& e = snap.edge(seg.edge_index);
-    double eb = e.bandwidth_bytes_per_sec.value_or(detail::default_bandwidth_bps(un, vn));
-    double el = e.latency_ns.value_or(detail::default_latency_ns(un, vn));
-    if (eb <= 0.0) eb = w.bandwidth_ref_bps;
-    bw = std::min(bw, eb);
-    lat += el;
-    any_bw = true;
-  }
-  if (!any_bw) bw = w.bandwidth_ref_bps;
-  p.estimated_bandwidth_bps = bw;
-  p.estimated_latency_ns = lat;
-  p.hop_count = static_cast<int>(p.segments.size());
-  p.locality = locality_between(snap, p.source, p.destination);
-  p.path_class = classify_path(snap, p.source, p.destination);
+TopologyPath no_path(TopologyNodeId from, TopologyNodeId to, const CostWeights& w, const char* reason) {
+  TopologyPath p;
+  p.source = from;
+  p.destination = to;
   p.cost_policy_version = w.version;
-  p.confidence = Confidence::MEDIUM;  // default; refined in cost_breakdown
+  p.reasons.push_back(reason);
+  return p;
 }
 
 }  // namespace
 
-TopologyPath shortest_path(const TopologySnapshot& snap, TopologyNodeId from,
-                           TopologyNodeId to, bool in_collocation) {
-  TopologyPath p;
-  p.source = from;
-  p.destination = to;
-  if (!snap.find_node(from) || !snap.find_node(to)) {
-    p.reasons.push_back("endpoint node not present in snapshot");
-    return p;
-  }
-  if (from == to) {
-    p.found = true;
-    p.hop_count = 0;
-    p.locality = LocalityClass::EXACT;
-    p.path_class = PathClass::SAME_OBJECT;
-    return p;
-  }
-  std::unordered_map<TopologyNodeId, TopologyNodeId> parent;
-  std::unordered_map<TopologyNodeId, size_t> came_edge;
+namespace detail {
+
+Routes fewest_hops(const TopologySnapshot& snap, TopologyNodeId from, const TopologyNodeId* until,
+                   bool in_collocation) {
+  Routes routes{{from, Step{from, 0}}};
   std::queue<TopologyNodeId> q;
-  std::unordered_set<TopologyNodeId> visited;
   q.push(from);
-  visited.insert(from);
-  bool found = false;
   while (!q.empty()) {
-    auto cur = q.front(); q.pop();
-    if (cur == to) { found = true; break; }
+    const TopologyNodeId cur = q.front();
+    q.pop();
+    if (until && cur == *until) break;
     for (const auto& ref : snap.adjacency(cur)) {
-      if (!traverse_edge(snap, ref, in_collocation)) continue;
-      auto nxt = ref.neighbor;
-      if (visited.insert(nxt).second) {
-        visited.insert(nxt);
-        parent[nxt] = cur;
-        came_edge[nxt] = ref.edge_index;
-        q.push(nxt);
-      }
+      if (!traverse_edge(snap.edge(ref.edge_index), in_collocation) || !snap.find_node(ref.neighbor)) continue;
+      if (routes.emplace(ref.neighbor, Step{cur, ref.edge_index}).second) q.push(ref.neighbor);
     }
   }
-  if (!found) {
-    p.reasons.push_back("no connected topology path between endpoints");
-    return p;
+  return routes;
+}
+
+Routes lowest_cost(const TopologySnapshot& snap, TopologyNodeId from, const TopologyNodeId* until,
+                   const CostWeights& w) {
+  using Entry = std::pair<double, TopologyNodeId>;
+  Routes routes{{from, Step{from, 0}}};
+  std::unordered_map<TopologyNodeId, double> dist{{from, 0.0}};
+  std::priority_queue<Entry, std::vector<Entry>, std::greater<>> pq;
+  pq.emplace(0.0, from);
+  while (!pq.empty()) {
+    const auto [d, u] = pq.top();
+    pq.pop();
+    if (until && u == *until) break;
+    if (d > dist[u]) continue;
+    const TopologyNode& un = snap.node(u);
+    for (const auto& ref : snap.adjacency(u)) {
+      const TopologyEdge& e = snap.edge(ref.edge_index);
+      const TopologyNode* vn = snap.find_node(ref.neighbor);
+      if (!traverse_edge(e, false) || !vn) continue;
+      CostBreakdown terms;
+      const double nd = d + add_edge_terms(un, *vn, e, w, terms);
+      const auto [it, first] = dist.try_emplace(ref.neighbor, nd);
+      if (!first && !(nd < it->second)) continue;
+      it->second = nd;
+      routes[ref.neighbor] = Step{u, ref.edge_index};
+      pq.emplace(nd, ref.neighbor);
+    }
   }
-  // Reconstruct.
-  std::vector<PathSegment> segs;
-  TopologyNodeId cur = to;
-  while (cur != from) {
-    auto prev = parent[cur];
-    auto ei = came_edge[cur];
-    segs.push_back(PathSegment{prev, cur, ei, snap.edge(ei).type, 0.0});
+  return routes;
+}
+
+TopologyPath trace(const TopologySnapshot& snap, const Routes& routes, TopologyNodeId from, TopologyNodeId to,
+                   const CostWeights& w) {
+  if (!snap.find_node(from) || !snap.find_node(to))
+    return no_path(from, to, w, "endpoint node not present in snapshot");
+  auto step = routes.find(to);
+  if (step == routes.end()) return no_path(from, to, w, "no connected topology path between endpoints");
+
+  TopologyPath p;
+  p.found = true;
+  p.source = from;
+  p.destination = to;
+  p.cost_policy_version = w.version;
+  p.locality = locality_between(snap, from, to);
+  p.path_class = classify_path(snap, from, to);
+  if (from == to) return p;
+
+  // A path is as certain as its least certain edge, and a fact of one kind
+  // only when all of its edges are.
+  p.estimated_bandwidth_bps = (std::numeric_limits<double>::max)();
+  p.confidence = Confidence::AUTHORITATIVE;
+  p.provenance = snap.edge(step->second.edge).provenance.kind;
+  for (TopologyNodeId cur = to; cur != from; step = routes.find(cur)) {
+    if (p.segments.size() == snap.bounds().max_path_length)
+      return no_path(from, to, w, "the path is longer than max_path_length");
+    const TopologyNodeId prev = step->second.prev;
+    const size_t index = step->second.edge;
+    const TopologyEdge& e = snap.edge(index);
+    const TopologyNode& un = snap.node(prev);
+    const TopologyNode& vn = snap.node(cur);
+    CostBreakdown terms;
+    const double cost = add_edge_terms(un, vn, e, w, terms);
+    p.segments.push_back(PathSegment{prev, cur, index, e.type, cost});
+    p.total_cost += cost;
+    double bw = e.bandwidth_bytes_per_sec.value_or(default_bandwidth_bps(un, vn));
+    if (bw <= 0.0) bw = w.bandwidth_ref_bps;
+    p.estimated_bandwidth_bps = (std::min)(p.estimated_bandwidth_bps, bw);
+    p.estimated_latency_ns += e.latency_ns.value_or(default_latency_ns(un, vn));
+    p.confidence = ConfidenceRanking::minimum(p.confidence, e.confidence);
+    if (e.provenance.kind != p.provenance)
+      p.provenance = e.provenance.kind == ProvenanceKind::UNKNOWN || p.provenance == ProvenanceKind::UNKNOWN
+                         ? ProvenanceKind::UNKNOWN : ProvenanceKind::INFERRED;
     cur = prev;
   }
-  std::reverse(segs.begin(), segs.end());
-  p.segments = std::move(segs);
-  p.found = true;
-  fill_path(snap, p, CostWeights{});
+  std::reverse(p.segments.begin(), p.segments.end());
+  p.hop_count = static_cast<int>(p.segments.size());
+  p.total_cost += numa_cost(snap.node(from), snap.node(to), w);
   return p;
+}
+
+}  // namespace detail
+
+TopologyPath shortest_path(const TopologySnapshot& snap, TopologyNodeId from,
+                           TopologyNodeId to, bool in_collocation) {
+  return detail::trace(snap, detail::fewest_hops(snap, from, &to, in_collocation), from, to, CostWeights{});
 }
 
 TopologyPath lowest_cost_path(const TopologySnapshot& snap, TopologyNodeId from,
                               TopologyNodeId to, const CostWeights& weights) {
-  TopologyPath p;
-  p.source = from;
-  p.destination = to;
-  if (!snap.find_node(from) || !snap.find_node(to)) {
-    p.reasons.push_back("endpoint node not present in snapshot");
-    return p;
-  }
-  if (from == to) {
-    p.found = true;
-    p.hop_count = 0;
-    p.locality = LocalityClass::EXACT;
-    p.path_class = PathClass::SAME_OBJECT;
-    p.cost_policy_version = weights.version;
-    return p;
-  }
-  using QE = std::pair<double, TopologyNodeId>;
-  std::priority_queue<QE, std::vector<QE>, std::greater<>> pq;
-  std::unordered_map<TopologyNodeId, double> dist;
-  std::unordered_map<TopologyNodeId, TopologyNodeId> parent;
-  std::unordered_map<TopologyNodeId, size_t> came_edge;
-  pq.emplace(0.0, from);
-  dist[from] = 0.0;
-  bool found = false;
-  while (!pq.empty()) {
-    auto [d, u] = pq.top(); pq.pop();
-    if (u == to) { found = true; break; }
-    if (d > dist[u]) continue;
-    for (const auto& ref : snap.adjacency(u)) {
-      if (!traverse_edge(snap, ref, false)) continue;
-      auto v = ref.neighbor;
-      const auto& e = snap.edge(ref.edge_index);
-      const TopologyNode& un = snap.node(u);
-      const TopologyNode& vn = snap.node(v);
-      double nd = d + detail::edge_traversal_cost(un, vn, e, weights);
-      auto it = dist.find(v);
-      if (it == dist.end() || nd < it->second) {
-        dist[v] = nd;
-        parent[v] = u;
-        came_edge[v] = ref.edge_index;
-        pq.emplace(nd, v);
-      }
-    }
-  }
-  if (!found) {
-    p.reasons.push_back("no connected topology path between endpoints");
-    return p;
-  }
-  std::vector<PathSegment> segs;
-  TopologyNodeId cur = to;
-  double total = 0.0;
-  while (cur != from) {
-    auto prev = parent[cur];
-    auto ei = came_edge[cur];
-    const auto& e = snap.edge(ei);
-    double ec = detail::edge_traversal_cost(snap.node(prev), snap.node(cur), e, weights);
-    total += ec;
-    segs.push_back(PathSegment{prev, cur, ei, e.type, ec});
-    cur = prev;
-  }
-  std::reverse(segs.begin(), segs.end());
-  p.segments = std::move(segs);
-  p.found = true;
-  p.total_cost = total;
-  // Path-level NUMA penalty: crossing between different NUMA nodes is an endpoint
-  // property, not an artifact of any NUMA-less intermediate node.
-  {
-    const TopologyNode& src = snap.node(from);
-    const TopologyNode& dst = snap.node(to);
-    if (src.native.numa_node && dst.native.numa_node && *src.native.numa_node != *dst.native.numa_node)
-      p.total_cost += weights.numa_penalty;
-  }
-  fill_path(snap, p, weights);
-  return p;
+  if (!snap.find_node(from)) return detail::trace(snap, {}, from, to, weights);
+  return detail::trace(snap, detail::lowest_cost(snap, from, &to, weights), from, to, weights);
 }
 
 }  // namespace topology_fabric

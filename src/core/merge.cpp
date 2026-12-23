@@ -2,8 +2,10 @@
 #include "topology_fabric/merge.hpp"
 #include "topology_fabric/node_id.hpp"
 #include "topology_fabric/confidence.hpp"
+#include "internal.hpp"
 #include <algorithm>
-#include <unordered_set>
+#include <map>
+#include <unordered_map>
 
 namespace topology_fabric {
 namespace {
@@ -31,7 +33,7 @@ int type_rank(NodeType t) noexcept {
 }
 
 std::string group_key(const ContributedNode& n) {
-  std::string k = n.native.canonical_key();
+  std::string k = detail::identity_key(n.type, n.native);
   if (k.empty()) k = std::string("type:") + std::string(to_string(n.type)) + ":" + n.name;
   return k;
 }
@@ -44,8 +46,17 @@ struct Member {
 
 bool better_type(NodeType a, NodeType b) noexcept { return type_rank(a) > type_rank(b); }
 
-bool higher_confidence(Confidence a, Confidence b) noexcept {
-  return ConfidenceRanking::rank(a) > ConfidenceRanking::rank(b);
+// Takes over the facts of another report about the same edge: what this one
+// does not say, and everything where the other one is more certain.
+void combine(TopologyEdge& kept, TopologyEdge&& other) {
+  if (ConfidenceRanking::rank(other.confidence) > ConfidenceRanking::rank(kept.confidence)) std::swap(kept, other);
+  if (!kept.width) kept.width = other.width;
+  if (!kept.pcie_generation) kept.pcie_generation = other.pcie_generation;
+  if (!kept.bandwidth_bytes_per_sec) kept.bandwidth_bytes_per_sec = other.bandwidth_bytes_per_sec;
+  if (!kept.latency_ns) kept.latency_ns = other.latency_ns;
+  if (!kept.peer_capability) kept.peer_capability = other.peer_capability;
+  if (kept.hop_count == 0) kept.hop_count = other.hop_count;
+  kept.properties.merge(other.properties);
 }
 
 // Merge NativeIdentity fields, favoring higher-confidence members (members pre-sorted
@@ -93,33 +104,33 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
   struct GroupData {
     std::vector<Member> members;
   };
-  std::unordered_map<std::string, GroupData> groups;
-  std::vector<std::tuple<size_t, std::string, std::string>> refMap;  // (ci, ref, group_key)
+  std::map<std::string, GroupData> groups;
+  // The refs of each provider, and for a ref of another provider the first
+  // declaration in the order of the contributions.
+  std::vector<std::unordered_map<std::string, std::string>> ownRefs(contributions.size());
+  std::unordered_map<std::string, std::string> anyRef;
+  std::string machineKey;
+  size_t dropped = 0;
 
   for (size_t ci = 0; ci < contributions.size(); ++ci) {
     const auto& c = contributions[ci];
     for (size_t i = 0; i < c.nodes.size(); ++i) {
       const auto& cn = c.nodes[i];
       std::string key = group_key(cn);
+      // A node beyond the bound resolves nothing: an edge to it is dangling and
+      // is dropped below. More about a node that is already in is welcome.
+      if (groups.size() >= bounds.max_nodes && !groups.count(key)) { ++dropped; continue; }
       groups[key].members.push_back(Member{&cn, ci, i});
-      // Bound check.
-      if (groups.size() > bounds.max_nodes) {
-        mg.warnings.push_back("max_nodes bound exceeded while merging; stopping node ingestion");
-        break;
-      }
+      ownRefs[ci].try_emplace(cn.ref, key);
+      anyRef.try_emplace(cn.ref, key);
+      if (machineKey.empty() && cn.type == NodeType::MACHINE) machineKey = key;
     }
   }
-  for (auto& [key, gd] : groups) {
-    for (auto& m : gd.members) refMap.push_back({m.ci, m.node->ref, key});
-  }
+  if (dropped) mg.warnings.push_back("max_nodes exceeded; dropped " + std::to_string(dropped) + " contributed node(s)");
 
   // 2. Resolve resolved type per group, order members best-first (confidence).
-  std::vector<std::pair<std::string, GroupData>> ordered(groups.begin(), groups.end());
-  std::sort(ordered.begin(), ordered.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-
   std::unordered_map<std::string, TopologyNodeId> groupNodeId;
-  for (auto& [key, gd] : ordered) {
+  for (auto& [key, gd] : groups) {
     auto& members = gd.members;
     std::stable_sort(members.begin(), members.end(), [](const Member& a, const Member& b) {
       int ca = ConfidenceRanking::rank(a.node->provenance.confidence);
@@ -131,11 +142,6 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
     // Resolved type = best type among members.
     NodeType best = members.front().node->type;
     for (auto& m : members) if (better_type(m.node->type, best)) best = m.node->type;
-
-    if (mg.nodes.size() >= bounds.max_nodes) {
-      mg.warnings.push_back("max_nodes exceeded; dropping group '" + key + "'");
-      continue;
-    }
 
     TopologyNode node;
     node.id = derive_node_id("touchstone", "node", key);
@@ -178,6 +184,7 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
         }
       }
     }
+    if (providers.size() > PropertyValue::kMaxVectorItems) providers.resize(PropertyValue::kMaxVectorItems);
     node.properties.emplace("tf.merged_providers",
                             PropertyValue::make_string_array(std::move(providers)));
     node.properties.emplace("tf.merged_members", PropertyValue(static_cast<int64_t>(members.size())));
@@ -185,35 +192,31 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
     mg.nodes.emplace(node.id, std::move(node));
   }
 
-  // 3. Resolve edges.
-  // Build global ref -> node id (deterministic: first group that declared the ref).
-  std::unordered_map<std::string, TopologyNodeId> refToId;
-  // Prefer canonical group keys.
-  for (auto& [key, gid] : groupNodeId) refToId.try_emplace(key, gid);
-  for (auto& [ci, ref, key] : refMap) {
-    // A group that was dropped (node bound) resolves nothing: an edge to it is
-    // dangling and is dropped below, not kept with an endpoint that is no node.
-    auto git = groupNodeId.find(key);
-    if (git != groupNodeId.end()) refToId.try_emplace(ref, git->second);
-  }
+  if (!machineKey.empty()) mg.machine = groupNodeId[machineKey];
 
+  // 3. Resolve edges. A ref is local to its provider, so the provider's own
+  // node comes first, then the node with that canonical key, then the node of
+  // another provider that uses the same ref.
+  auto resolve = [&](size_t ci, const std::string& ref) -> TopologyNodeId {
+    if (auto own = ownRefs[ci].find(ref); own != ownRefs[ci].end()) return groupNodeId[own->second];
+    if (auto key = groupNodeId.find(ref); key != groupNodeId.end()) return key->second;
+    if (auto any = anyRef.find(ref); any != anyRef.end()) return groupNodeId[any->second];
+    return kNullNodeId;
+  };
+
+  std::unordered_map<TopologyEdge::Key, size_t> known;   // where each edge is
+  size_t droppedEdges = 0;
   for (size_t ci = 0; ci < contributions.size(); ++ci) {
     const auto& c = contributions[ci];
     for (const auto& ce : c.edges) {
-      auto fit = refToId.find(ce.from_ref);
-      auto tit = refToId.find(ce.to_ref);
-      if (fit == refToId.end() || tit == refToId.end()) {
+      TopologyEdge e;
+      e.source = resolve(ci, ce.from_ref);
+      e.target = resolve(ci, ce.to_ref);
+      if (e.source.is_null() || e.target.is_null()) {
         mg.warnings.push_back("dangling edge dropped: '" + ce.from_ref + "' -> '" +
                               ce.to_ref + "' (unresolvable endpoint)");
         continue;
       }
-      if (mg.edges.size() >= bounds.max_edges) {
-        mg.warnings.push_back("max_edges exceeded; dropping remaining edges");
-        break;
-      }
-      TopologyEdge e;
-      e.source = fit->second;
-      e.target = tit->second;
       e.type = ce.type;
       e.direction = ce.direction;
       e.provenance = ce.provenance;
@@ -225,16 +228,14 @@ MergedGraph merge_contributions(const std::vector<Contribution>& contributions,
       e.hop_count = ce.hop_count;
       e.peer_capability = ce.peer_capability;
       e.properties = ce.properties;
+      const auto at = known.find(e.key());
+      if (at != known.end()) { combine(mg.edges[at->second], std::move(e)); continue; }
+      if (mg.edges.size() >= bounds.max_edges) { ++droppedEdges; continue; }
+      known.emplace(e.key(), mg.edges.size());
       mg.edges.push_back(std::move(e));
     }
   }
-  // Deduplicate identical edges (same key + direction).
-  std::unordered_set<TopologyEdge::Key> seen;
-  std::vector<TopologyEdge> dedup;
-  for (auto& e : mg.edges) {
-    if (seen.insert(e.key()).second) dedup.push_back(std::move(e));
-  }
-  mg.edges = std::move(dedup);
+  if (droppedEdges) mg.warnings.push_back("max_edges exceeded; dropped " + std::to_string(droppedEdges) + " edge(s)");
   return mg;
 }
 

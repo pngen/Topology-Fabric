@@ -146,9 +146,7 @@ edge deduplication in the merge, for diffing, and as a hash-map key.
 4. **No containment cycles** — the `CONTAINS` subgraph must be a strict DAG; a Kahn
    topological sort detects cycles (error).
 5. **Symmetric PEER_TO** — a directed `PEER_TO` edge without its reverse is a warning.
-6. **Accelerator PCI binding** — an accelerator claiming a PCI identity with no matching node is
-   a soft warning.
-7. **Unknown untyped node** — a node with type `UNKNOWN` and no category is a warning.
+6. **Unknown untyped node** — a node with type `UNKNOWN` and no category is a warning.
 
 ## Relationship semantics used by queries
 

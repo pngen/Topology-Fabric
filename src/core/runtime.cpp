@@ -5,8 +5,6 @@
 #include "providers/provider_factories.hpp"
 #include <chrono>
 #include <random>
-#include <sstream>
-#include <algorithm>
 #include <unordered_set>
 
 namespace topology_fabric {
@@ -48,22 +46,27 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::discover() {
   std::vector<Contribution> contributions;
   std::vector<std::string> allWarnings;
   bool anyPartial = false;
-  std::ostringstream provVersions;
 
   for (auto& provider : registry_.all()) {
     const auto t0 = std::chrono::steady_clock::now();
     Contribution cont;
-        try {
+    // Whatever a provider throws costs its contribution, never the discovery.
+    auto failed = [&](std::string why) {
+      cont = Contribution{};
+      cont.partial = true;
+      cont.warnings.push_back("provider threw: " + std::move(why));
+    };
+    try {
       cont = provider->discover(ctx);
     } catch (const std::exception& e) {
-      cont.success = false;
-      cont.partial = true;
-      cont.warnings.push_back(std::string("provider threw: ") + e.what());
+      failed(e.what());
+    } catch (...) {
+      failed("an exception of unknown type");
     }
+    if (cont.provider.empty()) { cont.provider = provider->name(); cont.version = provider->version(); }
     const auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     telemetry_.record_provider_run(provider->name(), cont.success, ms);
-    telemetry_.add_provider_time(ms);
     if (cont.partial) { anyPartial = true; telemetry_.record_partial_discovery(); }
     // What a provider had to say about its run belongs to the snapshot.
     for (const auto& w : cont.warnings) allWarnings.push_back(provider->name() + ": " + w);
@@ -78,8 +81,7 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::discover() {
   // graph is connected and path/locality reasoning works. Deterministic and safe:
   // a resource with no CONTAINS/ATTACHED_TO parent is placed under the machine.
   {
-    TopologyNodeId machineId = kNullNodeId;
-    for (const auto& [id, n] : merged.nodes) { if (n.type == NodeType::MACHINE) { machineId = id; break; } }
+    const TopologyNodeId machineId = merged.machine;
     if (machineId != kNullNodeId) {
       std::unordered_set<TopologyNodeId> hasParent;
       for (const auto& e : merged.edges)
@@ -100,21 +102,19 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::discover() {
     }
   }
 
-
-
   // Machine identity.
   std::string machineIdentity;
-  for (const auto& [id, n] : merged.nodes) {
-    if (n.type == NodeType::MACHINE) { machineIdentity = n.name; break; }
-  }
+  if (auto it = merged.nodes.find(merged.machine); it != merged.nodes.end()) machineIdentity = it->second.name;
   if (machineIdentity.empty()) machineIdentity = "unknown-machine";
+  // A snapshot with a synthetic node in it is not all discovered hardware.
+  bool anySynthetic = false;
+  for (const auto& [id, n] : merged.nodes) anySynthetic = anySynthetic || n.synthetic;
   std::string providerVersions;
   for (auto& c : contributions) { if (!providerVersions.empty()) providerVersions += ";"; providerVersions += c.provider + "=" + c.version; }
 
   telemetry_.record_merge_conflicts(merged.conflicts.size());
 
-  // Build provisional snapshot for generation decision.
-  auto build_snapshot = [&](uint64_t generation, bool synthetic) -> std::shared_ptr<const TopologySnapshot> {
+  auto build_snapshot = [&](uint64_t generation) -> std::shared_ptr<const TopologySnapshot> {
     SnapshotBuilder b(bounds_);
     SnapshotMetadata meta;
     meta.snapshot_id = "snap-" + std::to_string(++snapshot_counter_) + "-" + uuid_hex();
@@ -123,7 +123,7 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::discover() {
     meta.machine_identity = machineIdentity;
     meta.provider_versions = providerVersions;
     meta.partial_discovery = anyPartial;
-    meta.synthetic = synthetic;
+    meta.synthetic = anySynthetic;
     meta.warnings = allWarnings;
     for (const auto& [id, n] : merged.nodes) b.add_node(n);
     for (auto& e : merged.edges) b.add_edge(e);
@@ -131,23 +131,20 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::discover() {
     return b.take();
   };
 
-  auto prev = current_.load();
-  uint64_t gen;
-  if (!prev) gen = 1;
-  else {
-    auto provisional = build_snapshot(prev->metadata().generation, false);
-    auto d = compare_snapshots(*prev, *provisional);
-    gen = d.material_change ? prev->metadata().generation + 1 : prev->metadata().generation;
-    if (d.material_change) telemetry_.record_generation_change();
+  // The generation stays unless something material changed.
+  const auto prev = current_.load();
+  const uint64_t gen = prev ? prev->metadata().generation : 1;
+  auto snap = build_snapshot(gen);
+  if (prev && compare_snapshots(*prev, *snap).material_change) {
+    snap = build_snapshot(gen + 1);
+    telemetry_.record_generation_change();
   }
-
-  auto snap = build_snapshot(gen, false);
 
   telemetry_.record_nodes(snap->node_count());
   telemetry_.record_edges(snap->edge_count());
   std::unordered_map<NodeType, uint64_t> byType;
   for (const auto& [id, n] : snap->nodes()) ++byType[n.type];
-  for (auto& [t, c] : byType) telemetry_.record_node_type(t, c);
+  telemetry_.record_node_types(std::move(byType));
   telemetry_.record_snapshot_created();
   if (!snap->validation().ok) telemetry_.record_validation_failures(snap->validation().errors.size());
 
@@ -162,6 +159,24 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::discover() {
 uint64_t TopologyRuntime::generation() const noexcept {
   auto s = current_.load();
   return s ? s->metadata().generation : 0;
+}
+
+TopologyPath TopologyRuntime::path(const TopologySnapshot& snap, TopologyNodeId from, TopologyNodeId to,
+                                   const CostWeights& weights) const {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto p = lowest_cost_path(snap, from, to, weights);
+  telemetry_.record_path_query();
+  telemetry_.add_query_time(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  return p;
+}
+
+RankResult TopologyRuntime::rank(const TopologySnapshot& snap, TopologyNodeId source, NodeType type,
+                                 size_t max_candidates, const CostWeights& weights) const {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto r = rank_candidates(snap, source, type, max_candidates, weights);
+  telemetry_.record_ranking_query();
+  telemetry_.add_query_time(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  return r;
 }
 
 TopologyDiff TopologyRuntime::diff(const TopologySnapshot& before, const TopologySnapshot& after) const {
@@ -185,17 +200,7 @@ std::shared_ptr<const TopologySnapshot> TopologyRuntime::deserialize(const std::
 
 std::shared_ptr<const TopologySnapshot> TopologyRuntime::import_synthetic(const std::string& json) const {
   try {
-    auto snap = deserialize_snapshot_json(json, bounds_);
-    if (!snap->metadata().synthetic) {
-      // Force the synthetic flag by rebuilding the immutable snapshot.
-      SnapshotBuilder b(bounds_);
-      SnapshotMetadata meta = snap->metadata();
-      meta.synthetic = true;
-      b.set_metadata(std::move(meta));
-      for (const auto& [id, n] : snap->nodes()) b.add_node(n);
-      for (auto& e : snap->edges()) b.add_edge(e);
-      snap = b.take();
-    }
+    auto snap = import_synthetic_json(json, bounds_);
     telemetry_.record_imported_snapshot(true);
     return snap;
   } catch (...) {

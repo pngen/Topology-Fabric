@@ -38,7 +38,13 @@ set(TOPOLOGY_FABRIC_WARNINGS "")
 if(MSVC)
   list(APPEND TOPOLOGY_FABRIC_WARNINGS /W4)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  list(APPEND TOPOLOGY_FABRIC_WARNINGS -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+  list(APPEND TOPOLOGY_FABRIC_WARNINGS -Wall -Wextra -Wpedantic -Wconversion)
+  # GCC's -Wshadow also reports the names of a scoped enum.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    list(APPEND TOPOLOGY_FABRIC_WARNINGS -Wshadow=local)
+  else()
+    list(APPEND TOPOLOGY_FABRIC_WARNINGS -Wshadow)
+  endif()
 endif()
 
 if(TOPOLOGY_FABRIC_WARNINGS_AS_ERRORS)
@@ -49,25 +55,15 @@ if(TOPOLOGY_FABRIC_WARNINGS_AS_ERRORS)
   endif()
 endif()
 
-# Warning suppression list (MSVC) for known-benign system/CUDA-header codes.
-list(APPEND TOPOLOGY_FABRIC_MSVC_DISABLE
-  /wd4100
-  /wd4127
-  /wd4324
-  /wd4201
-  /wd4458
-  /wd4456
-  /wd4505
-  /wd4251
-  /wd4239
-  /wd4702
-  /wd4706
-  /wd4389
-  /wd4018
-  /wd4244
-  /wd4267
-  /wd4365
-)
+# Tests, examples and benchmarks give 16-bit identity fields plain int literals,
+# which C4244 reports from inside <optional>, and name only the fields they need
+# in an initializer. The library has no exception.
+set(TOPOLOGY_FABRIC_TEST_DISABLE "")
+if(MSVC)
+  list(APPEND TOPOLOGY_FABRIC_TEST_DISABLE /wd4244)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  list(APPEND TOPOLOGY_FABRIC_TEST_DISABLE -Wno-missing-field-initializers -Wno-sign-conversion)
+endif()
 
 # Topology Fabric core library
 add_library(topology_fabric
@@ -97,7 +93,6 @@ add_library(topology_fabric
   src/providers/pci.cpp
   src/providers/storage.cpp
   src/providers/network.cpp
-  src/providers/cuda.cpp
 )
 
 add_library(TopologyFabric::topology_fabric ALIAS topology_fabric)
@@ -111,9 +106,15 @@ target_include_directories(topology_fabric
 )
 
 target_compile_options(topology_fabric PRIVATE ${TOPOLOGY_FABRIC_WARNINGS})
-target_compile_options(topology_fabric PRIVATE ${TOPOLOGY_FABRIC_MSVC_DISABLE})
 
+# The public headers need C++20, so a program that uses the library does, too.
+target_compile_features(topology_fabric PUBLIC cxx_std_20)
+
+# CUDA provider (optional). Uses runtime dynamic loading of the NVIDIA
+# CUDA driver API (nvcuda.dll) so no build-time CUDA toolchain is required.
+# TOPOLOGY_FABRIC_ENABLE_CUDA=OFF excludes it entirely.
 if(TOPOLOGY_FABRIC_ENABLE_CUDA)
+  target_sources(topology_fabric PRIVATE src/providers/cuda.cpp)
   target_compile_definitions(topology_fabric PRIVATE TOPOLOGY_FABRIC_HAS_CUDA)
 endif()
 
@@ -128,26 +129,20 @@ set_target_properties(topology_fabric PROPERTIES
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
   POSITION_INDEPENDENT_CODE ON
+  # A DLL (BUILD_SHARED_LIBS=ON) exports nothing without this.
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
 )
-
-# CUDA provider (optional). Uses runtime dynamic loading of the NVIDIA
-# CUDA driver API (nvcuda.dll) so no build-time CUDA toolchain is required.
-# TOPOLOGY_FABRIC_ENABLE_CUDA=OFF excludes it entirely.
-if(TOPOLOGY_FABRIC_ENABLE_CUDA)
-  set(TOPOLOGY_FABRIC_CUDA_PROVIDER_SRC src/providers/cuda.cpp)
-else()
-  set(TOPOLOGY_FABRIC_CUDA_PROVIDER_SRC "")
-endif()
-# The provider is part of the core library; see src/providers/cuda.cpp.
-
 
 # CLI executable
 add_executable(topology-fabric
   src/cli/main.cpp
 )
 target_link_libraries(topology-fabric PRIVATE topology_fabric)
+if(MSVC)
+  # Names on the command line arrive as UTF-8, the encoding of the snapshots.
+  target_sources(topology-fabric PRIVATE src/cli/topology-fabric.manifest)
+endif()
 target_compile_options(topology-fabric PRIVATE ${TOPOLOGY_FABRIC_WARNINGS})
-target_compile_options(topology-fabric PRIVATE ${TOPOLOGY_FABRIC_MSVC_DISABLE})
 
 # Tests / examples / benchmarks
 if(TOPOLOGY_FABRIC_BUILD_TESTS)
@@ -194,6 +189,6 @@ install(EXPORT TopologyFabricTargets
 
 # Compile definitions for consumers
 target_compile_definitions(topology_fabric INTERFACE
-  TOPOLOGY_FABRIC_VERSION_MAJOR=@PROJECT_VERSION_MAJOR@
-  TOPOLOGY_FABRIC_VERSION_MINOR=@PROJECT_VERSION_MINOR@
-  TOPOLOGY_FABRIC_VERSION_PATCH=@PROJECT_VERSION_PATCH@)
+  TOPOLOGY_FABRIC_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+  TOPOLOGY_FABRIC_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+  TOPOLOGY_FABRIC_VERSION_PATCH=${PROJECT_VERSION_PATCH})
